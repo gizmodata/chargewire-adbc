@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.5.3] - 2026-12-24
+
+### Fixed
+
+- **A statement or bulk ingest could run twice** (#26) when its answer was lost and its session was gone
+  by the time the driver sent it again (a server restarting at that moment): the driver ran it once
+  more in the new session, so an `INSERT` in autocommit was stored twice and reported once. It now
+  fails with SQLSTATE `08007` and says that it may have run, and the connection goes on in the new
+  session. That covers prepared statements, an answer lost behind a proxy (502, 503 or 504), and the
+  repeat that Go's HTTP client sends on its own when a reused connection breaks. When a commit of a
+  partitioned ingest is in that position, the error says so too. A request that the server never
+  received can get the same error, because the driver can't tell the two apart.
+
 ## [2.5.2] - 2026-11-20
 
 ### Changed

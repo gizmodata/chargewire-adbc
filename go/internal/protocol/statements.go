@@ -142,7 +142,7 @@ func (s *Submission) request(arrow, async bool) *Request {
 			s.sent.Store(true)
 		}
 	}}
-	return &Request{Method: http.MethodPost, Path: s.path(), Header: header, Body: s.Body, Idempotent: true, Trace: trace}
+	return &Request{Method: http.MethodPost, Path: s.path(), Header: header, Body: s.Body, Idempotent: true, Work: true, Trace: trace}
 }
 
 // SubmitDocument is a submit's {"sql", "parameters"} body. Parameters is a
@@ -360,7 +360,7 @@ func (s *Session) Ingest(ctx context.Context, ir IngestRequest) (int64, error) {
 	}
 	resp, err := s.do(ctx, ScopeStatement, "", func(id string) (*Request, error) {
 		return &Request{Method: http.MethodPost, Path: sessionPath(id) + "/ingest", Query: query, Header: header,
-			Body: ir.Body, Idempotent: true}, nil
+			Body: ir.Body, Idempotent: true, Work: true}, nil
 	})
 	if err != nil {
 		return 0, err

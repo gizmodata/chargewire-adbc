@@ -33,6 +33,8 @@ type faultRule struct {
 	// the whole response after the server has answered.
 	cutAfter int64
 	times    int
+	// before runs once the server has answered, before the answer is dropped.
+	before func()
 }
 
 // newFaultProxy proxies to server.
@@ -53,6 +55,9 @@ func newFaultProxy(t *testing.T, server *testServer) *faultProxy {
 			return nil
 		case rule.cutAfter == 0:
 			resp.Body.Close()
+			if rule.before != nil {
+				rule.before()
+			}
 			return errDropResponse
 		}
 		resp.Body = &cutBody{ReadCloser: resp.Body, left: rule.cutAfter}

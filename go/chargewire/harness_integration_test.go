@@ -232,6 +232,20 @@ func (s *testServer) stop() {
 	}
 }
 
+// restart kills the server and starts it again on the same port and database:
+// its sessions and the Idempotency-Keys it knew are gone.
+func (s *testServer) restart() error {
+	_ = s.cmd.Process.Kill()
+	_ = s.cmd.Wait()
+	cmd := exec.Command(s.cmd.Path, s.cmd.Args[1:]...)
+	cmd.Env, cmd.Stdout, cmd.Stderr = s.cmd.Env, s.log, s.log
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	s.cmd = cmd
+	return s.waitUp()
+}
+
 // startServer launches a server of the test's own, for configurations the
 // shared one does not have (TLS, client certificates).
 func startServer(t *testing.T, extraArgs ...string) *testServer {

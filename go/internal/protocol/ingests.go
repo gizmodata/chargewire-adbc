@@ -100,7 +100,7 @@ func (s *Session) CommitIngest(ctx context.Context, h IngestHandle, parts int) (
 	if err != nil {
 		return 0, err
 	}
-	req := &Request{Method: http.MethodPost, Path: h.path() + "/commit", Body: body, Idempotent: true}
+	req := &Request{Method: http.MethodPost, Path: h.path() + "/commit", Body: body, Idempotent: true, Work: true}
 	resp, err := s.doHandle(ctx, h.SessionID, "partitioned ingest", req)
 	if err != nil {
 		return 0, err

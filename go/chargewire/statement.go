@@ -429,8 +429,12 @@ func (st *statementImpl) submit(ctx context.Context, sub *protocol.Submission, u
 // session was lost with a transaction that was, or may have been, open (its
 // work was rolled back; this execution would commit on its own), nor after SQL
 // changed the lost session's state (USE, SET, ...), which the replacement
-// doesn't have.
+// doesn't have. Nor when an earlier attempt of the execution got no answer: it
+// may have run.
 func preparedGone(err error) bool {
+	if protocol.MayHaveRun(err) {
+		return false
+	}
 	if lost, ok := errors.AsType[*protocol.SessionLostError](err); ok {
 		return lost.NewID != "" && !lost.Transaction && !lost.State
 	}

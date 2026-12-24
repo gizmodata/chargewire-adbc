@@ -155,6 +155,11 @@ type Request struct {
 	// is lost or the server asks for a retry: reads, deletes, and writes
 	// that carry an Idempotency-Key (§6.7).
 	Idempotent bool
+	// Work marks a request that does work which must not be done twice: it
+	// runs a statement or writes rows. When it fails after an attempt that got
+	// no answer, the error says that the work may have been done
+	// (UnansweredError).
+	Work bool
 	// BaseURL, when set, sends the request to another server of the same
 	// deployment (a partition's location, §6.2).
 	BaseURL *url.URL
@@ -189,6 +194,7 @@ type Request struct {
 func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 	backoff := gadgets.Backoff{Start: 200 * time.Millisecond, Max: 5 * time.Second, Mul: 2}
 	renewed := false
+	unanswered := false // an attempt so far may have reached the server, which didn't answer it
 	started := c.now()
 	for attempt := 1; ; attempt++ {
 		token := ""
@@ -202,7 +208,15 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 				return nil, err
 			}
 		}
-		resp, err := c.send(ctx, req, token)
+		sent := &sends{}
+		attemptCtx := ctx
+		if req.Work {
+			attemptCtx = sent.watch(ctx)
+		}
+		resp, err := c.send(attemptCtx, req, token)
+		if sent.unanswered(err == nil) {
+			unanswered = true
+		}
 		maxAttempts := c.maxAttempts
 		if req.MaxAttempts > 0 {
 			maxAttempts = min(maxAttempts, req.MaxAttempts)
@@ -234,6 +248,9 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 		if c.dialect != nil {
 			c.dialect.problem(problem)
 		}
+		if lostBehindProxy(problem) {
+			unanswered = true
+		}
 		switch {
 		case problem.Code == CodeServerResuming:
 			// A stopped server is starting again and did nothing with the
@@ -241,7 +258,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			// through the bounded retry below (a resume takes minutes).
 			wait, ok := c.resumeWait(req, problem, started)
 			if !ok {
-				return nil, problem
+				return nil, unansweredWork(req, unanswered, problem)
 			}
 			c.logger.DebugContext(ctx, "server resuming; waiting to send the request again", "path", req.Path,
 				"wait", wait, "request_id", problem.RequestID)
@@ -272,7 +289,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			}
 			continue
 		}
-		return nil, problem
+		return nil, unansweredWork(req, unanswered, problem)
 	}
 }
 
