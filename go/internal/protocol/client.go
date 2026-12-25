@@ -156,7 +156,7 @@ type Request struct {
 	// that carry an Idempotency-Key (§6.7).
 	Idempotent bool
 	// Work marks a request that does work which must not be done twice: it
-	// runs a statement or writes rows. When it fails after an attempt that got
+	// runs a statement, writes rows or commits. When it fails and an attempt got
 	// no answer, the error says that the work may have been done
 	// (UnansweredError).
 	Work bool
@@ -181,7 +181,8 @@ type Request struct {
 }
 
 // Do sends req and returns a 2xx response, whose body the caller closes. An
-// error response comes back as a *Problem.
+// error response comes back as a *Problem, or one wrapped in an
+// UnansweredError (Request.Work).
 //
 // Do retries what is safe to retry: transport failures and 421/429/502/503/504
 // answers to idempotent requests (honouring Retry-After), with backoff and
@@ -205,7 +206,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 		default:
 			var err error
 			if token, err = c.accessToken(ctx); err != nil {
-				return nil, err
+				return nil, outcomeUnknown(req, unanswered, err)
 			}
 		}
 		sent := &sends{}
@@ -214,7 +215,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			attemptCtx = sent.watch(ctx)
 		}
 		resp, err := c.send(attemptCtx, req, token)
-		if sent.unanswered(err == nil) {
+		if sent.unanswered(resp) {
 			unanswered = true
 		}
 		maxAttempts := c.maxAttempts
@@ -233,7 +234,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 				return nil, refusal
 			}
 			if !req.Idempotent || !canRepeat || permanent(err) {
-				return nil, &TransportError{Op: req.Method + " " + req.Path, Err: err}
+				return nil, outcomeUnknown(req, unanswered, &TransportError{Op: req.Method + " " + req.Path, Err: err})
 			}
 			c.logger.DebugContext(ctx, "retrying after transport error", "path", req.Path, "attempt", attempt, "error", err)
 			if err := gadgets.SleepCtx(ctx, backoff.Next()); err != nil {
@@ -274,7 +275,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			// operation, which the server refused before running it.
 			renewed = true
 			if err := c.renewToken(ctx, token); err != nil {
-				return nil, err
+				return nil, outcomeUnknown(req, unanswered, err)
 			}
 			attempt--
 			continue

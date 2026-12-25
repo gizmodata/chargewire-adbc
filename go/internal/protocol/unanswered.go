@@ -10,21 +10,21 @@ import (
 	"sync/atomic"
 )
 
-// UnansweredError is the answer to a request for work (Request.Work) whose
-// earlier attempt may have reached the server and got no answer, when this
-// answer doesn't tell what became of that attempt: the server no longer has
-// the session that knew its Idempotency-Key (§6.7), or doesn't take the
-// request now. The work may have been done, so the driver must not do it
-// again under another key.
+// UnansweredError is the failure of a request for work (Request.Work) that may
+// have reached the server and got no answer, when nothing after that tells
+// what became of it: the server can't be reached or doesn't take the request
+// now, or it no longer has the session that knew its Idempotency-Key (§6.7).
+// The work may have been done, so the driver must not do it again under
+// another key.
 type UnansweredError struct {
-	Problem *Problem
+	Err error
 }
 
 func (e *UnansweredError) Error() string {
-	return e.Problem.Error() + "; an earlier attempt of this request got no answer, so it may have run"
+	return e.Err.Error() + "; no answer says what became of the request, so it may have run"
 }
 
-func (e *UnansweredError) Unwrap() error { return e.Problem }
+func (e *UnansweredError) Unwrap() error { return e.Err }
 
 // mayHaveRun reports whether err leaves open that the request did its work.
 func mayHaveRun(err error) bool {
@@ -39,17 +39,23 @@ func MayHaveRun(err error) bool {
 	return ok && lost.MayHaveRun || mayHaveRun(err)
 }
 
-// unansweredWork is problem, or an UnansweredError when it leaves the outcome
-// of an earlier attempt open. Any other answer is the statement's own, which
+// unansweredWork is problem, the answer to req, or an UnansweredError when it
+// leaves the outcome of an earlier attempt open. An answer other than those below is the statement's own, which
 // the server found by the Idempotency-Key.
 func unansweredWork(req *Request, unanswered bool, problem *Problem) error {
-	if !req.Work || !unanswered {
-		return problem
-	}
 	if problem.Status == http.StatusUnauthorized || problem.Status == http.StatusNotFound || retryableStatus(problem.Status) {
-		return &UnansweredError{Problem: problem}
+		return outcomeUnknown(req, unanswered, problem)
 	}
 	return problem
+}
+
+// outcomeUnknown is err, a failure that isn't the server's answer to req, or
+// an UnansweredError when an attempt of req got no answer.
+func outcomeUnknown(req *Request, unanswered bool, err error) error {
+	if !req.Work || !unanswered {
+		return err
+	}
+	return &UnansweredError{Err: err}
 }
 
 // lostBehindProxy reports an answer that a proxy gave for a server whose own
@@ -87,12 +93,17 @@ func (s *sends) watch(ctx context.Context) context.Context {
 	})
 }
 
-// unanswered reports whether a send that may have reached the server whole
-// got no answer; answered says whether the last one did.
-func (s *sends) unanswered(answered bool) bool {
+// unanswered reports whether a send that may have reached the server whole got
+// no answer. resp is the call's answer, nil when it failed; each redirect on
+// the way to it answered one send too.
+func (s *sends) unanswered(resp *http.Response) bool {
 	whole := s.started.Load() - s.failed.Load()
-	if answered {
+	for resp != nil {
 		whole--
+		if resp.Request == nil {
+			break
+		}
+		resp = resp.Request.Response
 	}
 	return whole > 0
 }

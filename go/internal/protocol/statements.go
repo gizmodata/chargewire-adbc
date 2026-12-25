@@ -221,11 +221,17 @@ func (s *Session) Status(ctx context.Context, ref StatementRef, wait time.Durati
 	return doc, decodeJSON(resp, doc)
 }
 
-// WaitDone long-polls until the statement reaches a terminal state.
+// WaitDone long-polls until the statement reaches a terminal state. The server
+// had taken it, so when its session or the connection is lost before that, it may have run.
 func (s *Session) WaitDone(ctx context.Context, ref StatementRef, doc *StatementDocument, poll time.Duration) (*StatementDocument, error) {
 	for !doc.State.Terminal() {
 		var err error
 		if doc, err = s.Status(ctx, ref, poll); err != nil {
+			if lost, ok := errors.AsType[*SessionLostError](err); ok {
+				lost.MayHaveRun = true
+			} else if _, ok := errors.AsType[*TransportError](err); ok {
+				err = &UnansweredError{Err: err}
+			}
 			return nil, err
 		}
 	}

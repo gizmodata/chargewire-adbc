@@ -583,8 +583,9 @@ type SessionLostError struct {
 	// (USE, SET, RESET, PRAGMA), which the replacement session doesn't have,
 	// so the request was not run again there.
 	State bool
-	// MayHaveRun says that an earlier attempt of the request got no answer, so
-	// that its work may have been done: it was not done again.
+	// MayHaveRun says that an attempt of the request got no answer, or that its
+	// statement was still running, so that the work may have been done: it was
+	// not done again.
 	MayHaveRun bool
 	Cause      error
 }
@@ -611,7 +612,7 @@ func (e *SessionLostError) Error() string {
 		}
 	}
 	if e.MayHaveRun {
-		b.WriteString("; the request was not run again: check what is stored before repeating it")
+		b.WriteString("; it may have run and was not run again: check what is stored before repeating it")
 	}
 	switch {
 	case e.NewID != "":
@@ -1055,7 +1056,8 @@ func (s *Session) endTransaction(ctx context.Context, action string) error {
 		return err
 	}
 	id := s.ID()
-	resp, err := s.doHandle(ctx, id, "open transaction", &Request{Method: http.MethodPost, Path: sessionPath(id) + "/" + action})
+	resp, err := s.doHandle(ctx, id, "open transaction", &Request{Method: http.MethodPost, Path: sessionPath(id) + "/" + action,
+		Work: action == "commit"})
 	if err != nil {
 		return err
 	}

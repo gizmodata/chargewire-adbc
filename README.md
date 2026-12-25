@@ -516,7 +516,8 @@ Route by something both clients send, or connect both to the instance's own addr
   statement or upload run again when an earlier attempt of it got no answer (the connection broke,
   or a proxy answered 502, 503 or 504 in the server's place): the session that knew its
   `Idempotency-Key` is gone, so nobody can tell whether it ran. It fails with SQLSTATE `08007` and
-  says that it may have run: check what is stored before repeating it. With
+  says that it may have run: check what is stored before repeating it. So does a statement, ingest or
+  commit whose answer was lost when the server can't be reached afterwards. With
   `chargewire.session.reconnect=false` the connection stays broken. A session ended for
   any other reason (`killed` by an administrator, credentials changed, …) is an error with the
   reason, and is not replaced.

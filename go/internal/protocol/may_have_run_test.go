@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -147,5 +149,130 @@ func TestRefusedWorkIsRunInTheReplacement(t *testing.T) {
 				t.Fatalf("%d statements ran", n)
 			}
 		})
+	}
+}
+
+// assertMayHaveRun checks an error for work that was done once, unanswered.
+func assertMayHaveRun(t *testing.T, err error, done int) {
+	t.Helper()
+	if done != 1 {
+		t.Errorf("the work was done %d times, want once", done)
+	}
+	if !MayHaveRun(err) || !strings.Contains(err.Error(), "may have run") {
+		t.Errorf("the error doesn't say that the work may have been done: %v", err)
+	}
+}
+
+// A lost answer stays lost whatever goes wrong next: the error says that the
+// work may have been done when the server doesn't come back, when signing in
+// again fails, and for a commit, which is never sent again.
+func TestLostAnswerFollowedByAnotherFailure(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, route string
+		// after answers every request once the work is done.
+		after func(w http.ResponseWriter, r *http.Request)
+		run   func(*Session) error
+	}{
+		{"the server stays down", "/statements", func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+		}, func(s *Session) error { return submitUpdate(t, s) }},
+		{"signing in again fails", "/statements", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/auth/token") {
+				writeProblem(w, http.StatusForbidden, "sign_in_closed", "")
+				return
+			}
+			writeProblem(w, http.StatusUnauthorized, CodeInvalidToken, "")
+		}, func(s *Session) error { return submitUpdate(t, s) }},
+		{"commit", "/commit", func(w http.ResponseWriter, _ *http.Request) {
+			writeProblem(w, http.StatusNotFound, CodeSessionNotFound, "")
+		}, func(s *Session) error { return s.Commit(ctx) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t).withSessions()
+			inner, done := f.server.Config.Handler, 0
+			f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				f.mu.Lock()
+				over := done > 0
+				f.mu.Unlock()
+				switch {
+				case over:
+					tc.after(w, r)
+				case strings.HasSuffix(r.URL.Path, tc.route):
+					_, _ = io.Copy(io.Discard, r.Body)
+					f.mu.Lock()
+					done++
+					f.mu.Unlock()
+					conn, _, _ := w.(http.Hijacker).Hijack()
+					conn.Close()
+				default:
+					inner.ServeHTTP(w, r)
+				}
+			})
+			session, err := f.client(password, 4).OpenSession(ctx, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = tc.run(session)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			assertMayHaveRun(t, err, done)
+		})
+	}
+}
+
+// A statement the server had taken, lost with its session while the driver
+// waits for its end, may have run.
+func TestRunningStatementLostWithItsSession(t *testing.T) {
+	f := newFake(t).withSessions()
+	inner, done := f.server.Config.Handler, 0
+	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/statements") && r.Method == http.MethodPost:
+			f.mu.Lock()
+			done++
+			f.mu.Unlock()
+			f.evict()
+			writeJSON(w, http.StatusAccepted, map[string]any{"statement_id": "q1", "state": "running"})
+		case strings.Contains(r.URL.Path, "/statements/q1"):
+			writeProblem(w, http.StatusNotFound, CodeSessionNotFound, "")
+		default:
+			inner.ServeHTTP(w, r)
+		}
+	})
+	session, err := f.client(password, 4).OpenSession(context.Background(), nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := StatementRef{SessionID: session.ID(), StatementID: "q1"}
+	if err := submitUpdate(t, session); err != nil {
+		t.Fatal(err)
+	}
+	_, err = session.WaitDone(context.Background(), ref, &StatementDocument{StatementID: "q1", State: "running"}, 0)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assertMayHaveRun(t, err, done)
+}
+
+// A redirect is an answer: behind one, a session lost while idle is replaced
+// and the statement runs there.
+func TestRedirectIsNotALostAnswer(t *testing.T) {
+	f := newFake(t).withSessions()
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, f.server.URL+r.URL.RequestURI(), http.StatusPermanentRedirect)
+	}))
+	defer front.Close()
+	base, _ := url.Parse(front.URL + "/chargewire")
+	session, err := NewClient(Config{BaseURL: base, Credentials: password, MaxAttempts: 4}).OpenSession(context.Background(), nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.evict()
+	if err := submitUpdate(t, session); err != nil {
+		t.Fatalf("the statement did not run in the replacement: %v", err)
+	}
+	if n := f.statementsRun(session.ID()); n != 1 {
+		t.Fatalf("%d statements ran", n)
 	}
 }
