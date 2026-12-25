@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -393,6 +394,76 @@ func TestIntegrationPreparedStatementSurvivesLostSession(t *testing.T) {
 		}
 		if i == 0 {
 			killSession(t, cnxn)
+		}
+	}
+}
+
+// Work whose answer was lost together with its session (the server
+// restarts right after it) is not done again in the replacement session: the error says
+// that it may have run, and the connection goes on.
+func TestIntegrationLostAnswerAndSessionRunsOnce(t *testing.T) {
+	nearLink(t)
+	server := startServer(t, envOr("CHARGEWIRE_ADBC_TEST_SERVER_DATABASE_FLAG", "--database"), filepath.Join(t.TempDir(), "once.duckdb"))
+	rec := keyValueBatch([]int64{1}, []string{"a"})
+	defer rec.Release()
+	for name, tc := range map[string]struct {
+		route string
+		write func(cnxn adbc.ConnectionWithContext, stmt *statementImpl) error
+	}{
+		"statement": {"/statements", func(_ adbc.ConnectionWithContext, stmt *statementImpl) error {
+			setQuery(t, stmt, "INSERT INTO lost_both VALUES (1, 'a')")
+			_, err := stmt.ExecuteUpdate(context.Background())
+			return err
+		}},
+		"prepared statement": {"/execute", func(_ adbc.ConnectionWithContext, stmt *statementImpl) error {
+			setQuery(t, stmt, "INSERT INTO lost_both VALUES (?, 'a')")
+			bindInt32(t, stmt, 1)
+			_, err := stmt.ExecuteUpdate(context.Background())
+			return err
+		}},
+		"ingest": {"/ingest", func(cnxn adbc.ConnectionWithContext, _ *statementImpl) error {
+			_, err := ingest(t, cnxn, "lost_both", adbc.OptionValueIngestModeAppend, rec, nil)
+			return err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxy := newFaultProxy(t, server)
+			cnxn := connect(t, openDB(t, server, map[string]string{adbc.OptionKeyURI: proxy.uri()}))
+			execUpdate(t, cnxn, "CREATE OR REPLACE TABLE lost_both (k BIGINT, v VARCHAR)")
+			stmt := newStmt(t, cnxn)
+			proxy.add(&faultRule{match: isPost(tc.route), times: 1, before: func() {
+				if err := server.restart(); err != nil {
+					t.Errorf("restarting the server: %v", err)
+				}
+			}})
+			err := tc.write(cnxn, stmt)
+			assertStatus(t, err, adbc.StatusIO, protocol.CodeSessionNotFound)
+			if adbcErr, _ := errors.AsType[adbc.Error](err); string(adbcErr.SqlState[:]) != "08007" {
+				t.Errorf("SQLSTATE %q", adbcErr.SqlState)
+			}
+			if !strings.Contains(err.Error(), "may have run") {
+				t.Errorf("the error doesn't say that it may have run: %v", err)
+			}
+			if got := scalarInt(t, cnxn, "SELECT count(*) FROM lost_both"); got != 1 {
+				t.Fatalf("the row is there %d times, want once", got)
+			}
+		})
+	}
+}
+
+// A server that restarts while the connection is idle costs nothing: the next
+// statement was never sent before, so it runs in the replacement session.
+func TestIntegrationRestartWhileIdleIsInvisible(t *testing.T) {
+	server := startServer(t, envOr("CHARGEWIRE_ADBC_TEST_SERVER_DATABASE_FLAG", "--database"), filepath.Join(t.TempDir(), "idle.duckdb"))
+	cnxn := connect(t, openDB(t, server, nil))
+	execUpdate(t, cnxn, "CREATE OR REPLACE TABLE idle_restart (k BIGINT)")
+	for i := range 5 {
+		if err := server.restart(); err != nil {
+			t.Fatal(err)
+		}
+		execUpdate(t, cnxn, "INSERT INTO idle_restart VALUES (1)")
+		if got := scalarInt(t, cnxn, "SELECT count(*) FROM idle_restart"); got != int64(i+1) {
+			t.Fatalf("%d rows after restart %d", got, i+1)
 		}
 	}
 }

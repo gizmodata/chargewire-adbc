@@ -155,6 +155,11 @@ type Request struct {
 	// is lost or the server asks for a retry: reads, deletes, and writes
 	// that carry an Idempotency-Key (§6.7).
 	Idempotent bool
+	// Work marks a request that does work which must not be done twice: it
+	// runs a statement, writes rows or commits. When it fails and an attempt got
+	// no answer, the error says that the work may have been done
+	// (UnansweredError).
+	Work bool
 	// BaseURL, when set, sends the request to another server of the same
 	// deployment (a partition's location, §6.2).
 	BaseURL *url.URL
@@ -176,7 +181,8 @@ type Request struct {
 }
 
 // Do sends req and returns a 2xx response, whose body the caller closes. An
-// error response comes back as a *Problem.
+// error response comes back as a *Problem, or one wrapped in an
+// UnansweredError (Request.Work).
 //
 // Do retries what is safe to retry: transport failures and 421/429/502/503/504
 // answers to idempotent requests (honouring Retry-After), with backoff and
@@ -189,6 +195,7 @@ type Request struct {
 func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 	backoff := gadgets.Backoff{Start: 200 * time.Millisecond, Max: 5 * time.Second, Mul: 2}
 	renewed := false
+	unanswered := false // an attempt so far may have reached the server, which didn't answer it
 	started := c.now()
 	for attempt := 1; ; attempt++ {
 		token := ""
@@ -199,10 +206,18 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 		default:
 			var err error
 			if token, err = c.accessToken(ctx); err != nil {
-				return nil, err
+				return nil, outcomeUnknown(req, unanswered, err)
 			}
 		}
-		resp, err := c.send(ctx, req, token)
+		sent := &sends{}
+		attemptCtx := ctx
+		if req.Work {
+			attemptCtx = sent.watch(ctx)
+		}
+		resp, err := c.send(attemptCtx, req, token)
+		if sent.unanswered(resp) {
+			unanswered = true
+		}
 		maxAttempts := c.maxAttempts
 		if req.MaxAttempts > 0 {
 			maxAttempts = min(maxAttempts, req.MaxAttempts)
@@ -219,7 +234,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 				return nil, refusal
 			}
 			if !req.Idempotent || !canRepeat || permanent(err) {
-				return nil, &TransportError{Op: req.Method + " " + req.Path, Err: err}
+				return nil, outcomeUnknown(req, unanswered, &TransportError{Op: req.Method + " " + req.Path, Err: err})
 			}
 			c.logger.DebugContext(ctx, "retrying after transport error", "path", req.Path, "attempt", attempt, "error", err)
 			if err := gadgets.SleepCtx(ctx, backoff.Next()); err != nil {
@@ -234,6 +249,9 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 		if c.dialect != nil {
 			c.dialect.problem(problem)
 		}
+		if lostBehindProxy(problem) {
+			unanswered = true
+		}
 		switch {
 		case problem.Code == CodeServerResuming:
 			// A stopped server is starting again and did nothing with the
@@ -241,7 +259,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			// through the bounded retry below (a resume takes minutes).
 			wait, ok := c.resumeWait(req, problem, started)
 			if !ok {
-				return nil, problem
+				return nil, unansweredWork(req, unanswered, problem)
 			}
 			c.logger.DebugContext(ctx, "server resuming; waiting to send the request again", "path", req.Path,
 				"wait", wait, "request_id", problem.RequestID)
@@ -257,7 +275,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			// operation, which the server refused before running it.
 			renewed = true
 			if err := c.renewToken(ctx, token); err != nil {
-				return nil, err
+				return nil, outcomeUnknown(req, unanswered, err)
 			}
 			attempt--
 			continue
@@ -272,7 +290,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			}
 			continue
 		}
-		return nil, problem
+		return nil, unansweredWork(req, unanswered, problem)
 	}
 }
 

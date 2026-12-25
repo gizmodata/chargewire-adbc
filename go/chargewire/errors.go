@@ -64,6 +64,9 @@ func wrapError(err error, op string) error {
 			adbcErr.Details = append(adbcErr.Details, &adbc.TextErrorDetail{Name: ErrorDetailCancelReason, Detail: p.CancelReason})
 		}
 	}
+	if protocol.MayHaveRun(err) {
+		copy(adbcErr.SqlState[:], sqlstateOutcomeUnknown)
+	}
 	return &driverError{adbcErr: adbcErr, cause: err}
 }
 
@@ -142,6 +145,11 @@ const (
 	sqlstateDuplicateTable          = "42P07"
 	sqlstateClassIntegrityViolation = "23"
 )
+
+// sqlstateOutcomeUnknown is the SQLSTATE of an error that leaves open whether
+// the request did its work (protocol.MayHaveRun): the standard's "transaction
+// resolution unknown", as in the Chargewire JDBC driver.
+const sqlstateOutcomeUnknown = "08007"
 
 // codeStatuses maps every Chargewire error code of version 1 (§11), and the
 // driver's own client_ codes, to the ADBC status that says what to do about

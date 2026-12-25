@@ -104,7 +104,9 @@ failures mid-stream; lost sessions (replaced with options replayed, temporary st
 reported, refused inside a transaction begun with autocommit off or with SQL `BEGIN`, for plain,
 queried and prepared statements and metadata calls, run again after a SQL `COMMIT`, refused after
 SQL `USE` (and run again without it, or with the state marked restored), commit
-refused, reconnect off, prepared statement re-prepared, retained result lost); a session the
+refused, reconnect off, prepared statement re-prepared, retained result lost, and a statement,
+prepared statement or upload whose answer was lost as the server restarted not run again, a restart
+while idle invisible); a session the
 server ended for idling in a transaction (`idle_in_transaction`, a server of its own started with
 the idle-in-transaction timeout flag named by `CHARGEWIRE_ADBC_TEST_SERVER_IDLE_IN_TRANSACTION_FLAG`,
 Hardcharger's `--idle-in-transaction-session-timeout`): replaced, the statement not run again,

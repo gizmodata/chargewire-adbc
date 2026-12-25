@@ -583,7 +583,11 @@ type SessionLostError struct {
 	// (USE, SET, RESET, PRAGMA), which the replacement session doesn't have,
 	// so the request was not run again there.
 	State bool
-	Cause error
+	// MayHaveRun says that an attempt of the request got no answer, or that its
+	// statement was still running, so that the work may have been done: it was
+	// not done again.
+	MayHaveRun bool
+	Cause      error
 }
 
 func (e *SessionLostError) Error() string {
@@ -606,6 +610,9 @@ func (e *SessionLostError) Error() string {
 		if e.NewID != "" && !e.Transaction {
 			b.WriteString(", so this request did not run again in a new session, where it would have run without them")
 		}
+	}
+	if e.MayHaveRun {
+		b.WriteString("; it may have run and was not run again: check what is stored before repeating it")
 	}
 	switch {
 	case e.NewID != "":
@@ -733,7 +740,8 @@ func lostError(id, newID, lostWhat string, txLost, stateLost bool, cause error) 
 	if txLost && lostWhat == "" {
 		lostWhat = "open transaction"
 	}
-	return &SessionLostError{OldID: id, NewID: newID, Lost: lostWhat, Transaction: txLost, State: stateLost, Cause: cause}
+	return &SessionLostError{OldID: id, NewID: newID, Lost: lostWhat, Transaction: txLost, State: stateLost,
+		MayHaveRun: mayHaveRun(cause), Cause: cause}
 }
 
 // sqlStateOf reports whether SQL changed the state of session id, the current
@@ -782,6 +790,11 @@ func (s *Session) do(ctx context.Context, scope Scope, lostWhat string, build fu
 		// INSERT INTO t would land in another schema's table, or a statement
 		// run with other settings, without an error.
 		return nil, lostError(id, newID, lostWhat, false, true, err)
+	case mayHaveRun(err):
+		// The lost session was the one that knew the request's
+		// Idempotency-Key: running it in the replacement could do its work a
+		// second time.
+		return nil, lostError(id, newID, lostWhat, false, false, err)
 	case !req.Body.Replayable():
 		return nil, &SessionLostError{OldID: id, NewID: newID, Lost: "upload (it streamed, so it cannot be sent again)", Cause: err}
 	}
@@ -1043,7 +1056,8 @@ func (s *Session) endTransaction(ctx context.Context, action string) error {
 		return err
 	}
 	id := s.ID()
-	resp, err := s.doHandle(ctx, id, "open transaction", &Request{Method: http.MethodPost, Path: sessionPath(id) + "/" + action})
+	resp, err := s.doHandle(ctx, id, "open transaction", &Request{Method: http.MethodPost, Path: sessionPath(id) + "/" + action,
+		Work: action == "commit"})
 	if err != nil {
 		return err
 	}

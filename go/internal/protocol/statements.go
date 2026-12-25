@@ -142,7 +142,7 @@ func (s *Submission) request(arrow, async bool) *Request {
 			s.sent.Store(true)
 		}
 	}}
-	return &Request{Method: http.MethodPost, Path: s.path(), Header: header, Body: s.Body, Idempotent: true, Trace: trace}
+	return &Request{Method: http.MethodPost, Path: s.path(), Header: header, Body: s.Body, Idempotent: true, Work: true, Trace: trace}
 }
 
 // SubmitDocument is a submit's {"sql", "parameters"} body. Parameters is a
@@ -221,11 +221,17 @@ func (s *Session) Status(ctx context.Context, ref StatementRef, wait time.Durati
 	return doc, decodeJSON(resp, doc)
 }
 
-// WaitDone long-polls until the statement reaches a terminal state.
+// WaitDone long-polls until the statement reaches a terminal state. The server
+// had taken it, so when the driver can't learn how it ended, it may have run.
 func (s *Session) WaitDone(ctx context.Context, ref StatementRef, doc *StatementDocument, poll time.Duration) (*StatementDocument, error) {
 	for !doc.State.Terminal() {
 		var err error
 		if doc, err = s.Status(ctx, ref, poll); err != nil {
+			if lost, ok := errors.AsType[*SessionLostError](err); ok {
+				lost.MayHaveRun = true
+			} else if ctx.Err() == nil {
+				err = &UnansweredError{Err: err}
+			}
 			return nil, err
 		}
 	}
@@ -360,7 +366,7 @@ func (s *Session) Ingest(ctx context.Context, ir IngestRequest) (int64, error) {
 	}
 	resp, err := s.do(ctx, ScopeStatement, "", func(id string) (*Request, error) {
 		return &Request{Method: http.MethodPost, Path: sessionPath(id) + "/ingest", Query: query, Header: header,
-			Body: ir.Body, Idempotent: true}, nil
+			Body: ir.Body, Idempotent: true, Work: true}, nil
 	})
 	if err != nil {
 		return 0, err
