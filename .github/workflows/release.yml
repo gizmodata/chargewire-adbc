@@ -95,9 +95,10 @@ jobs:
         shell: bash
         run: |
           # The runner's gcc is x86_64 MinGW, which can't build the aarch64 cgo runtime.
-          curl -sSL -o "$RUNNER_TEMP/llvm-mingw.zip" \
+          curl -sSL --fail --retry 5 --retry-all-errors --retry-max-time 120 -o "$RUNNER_TEMP/llvm-mingw.zip" \
             https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-ucrt-aarch64.zip
-          unzip -q "$RUNNER_TEMP/llvm-mingw.zip" -d "$RUNNER_TEMP"
+          # Windows' own tar reads zip files; the runner image has no unzip since December 2026.
+          "$SYSTEMROOT/System32/tar.exe" -xf "$RUNNER_TEMP/llvm-mingw.zip" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/llvm-mingw-20260616-ucrt-aarch64/bin" >> "$GITHUB_PATH"
           echo "CC=aarch64-w64-mingw32-gcc" >> "$GITHUB_ENV"
 
