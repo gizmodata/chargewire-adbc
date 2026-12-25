@@ -77,6 +77,9 @@ func lostBehindProxy(problem *Problem) bool {
 type sends struct {
 	started atomic.Int32
 	failed  atomic.Int32
+	// open: a send has started whose end was not reported yet. net/http waits
+	// for a send to end before it sends again.
+	open atomic.Bool
 }
 
 // watch counts the sends of a request made with the context it returns.
@@ -84,9 +87,14 @@ func (s *sends) watch(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		// Counted from the start of the request, not from its end: the answer
 		// can be lost before the end is reported.
-		WroteHeaders: func() { s.started.Add(1) },
+		WroteHeaders: func() {
+			s.started.Add(1)
+			s.open.Store(true)
+		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err != nil {
+			// A send that failed before its headers were written never counted
+			// as started, so it must not make up for one that did.
+			if s.open.Swap(false) && info.Err != nil {
 				s.failed.Add(1) // the server never had all of it
 			}
 		},

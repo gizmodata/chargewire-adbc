@@ -5,11 +5,14 @@ package protocol
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -222,9 +225,22 @@ func TestLostAnswerFollowedByAnotherFailure(t *testing.T) {
 	}
 }
 
-// A statement the server had taken, lost with its session while the driver
-// waits for its end, may have run.
-func TestRunningStatementLostWithItsSession(t *testing.T) {
+// A statement the server had taken, lost while the driver waits for its end
+// (the session is gone, or a proxy has no server to ask), may have run.
+func TestRunningStatementLost(t *testing.T) {
+	t.Run("session gone", func(t *testing.T) {
+		testRunningStatementLost(t, func(w http.ResponseWriter) {
+			writeProblem(w, http.StatusNotFound, CodeSessionNotFound, "")
+		})
+	})
+	t.Run("proxy", func(t *testing.T) {
+		testRunningStatementLost(t, func(w http.ResponseWriter) {
+			http.Error(w, "<html>bad gateway</html>", http.StatusBadGateway)
+		})
+	})
+}
+
+func testRunningStatementLost(t *testing.T, poll func(http.ResponseWriter)) {
 	f := newFake(t).withSessions()
 	inner, done := f.server.Config.Handler, 0
 	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -236,7 +252,7 @@ func TestRunningStatementLostWithItsSession(t *testing.T) {
 			f.evict()
 			writeJSON(w, http.StatusAccepted, map[string]any{"statement_id": "q1", "state": "running"})
 		case strings.Contains(r.URL.Path, "/statements/q1"):
-			writeProblem(w, http.StatusNotFound, CodeSessionNotFound, "")
+			poll(w)
 		default:
 			inner.ServeHTTP(w, r)
 		}
@@ -274,5 +290,52 @@ func TestRedirectIsNotALostAnswer(t *testing.T) {
 	}
 	if n := f.statementsRun(session.ID()); n != 1 {
 		t.Fatalf("%d statements ran", n)
+	}
+}
+
+// brokenConn fails every write once its connection is broken.
+type brokenConn struct {
+	net.Conn
+	broken *atomic.Bool
+	old    bool
+}
+
+func (c *brokenConn) Write(p []byte) (int, error) {
+	if c.old && c.broken.Load() {
+		return 0, &net.OpError{Op: "write", Net: "tcp", Err: errors.New("broken pipe")}
+	}
+	return c.Conn.Write(p)
+}
+
+// net/http sends a request again by itself when writing it to a reused
+// connection fails. That first send never counts, whether it failed before
+// its headers were out (more of them than net/http buffers, 4 KiB) or after:
+// the second one's lost answer still leaves the outcome open.
+func TestLostAnswerAfterAFailedWrite(t *testing.T) {
+	for _, size := range []int{100, 6000} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f := newFake(t).withSessions()
+			done := f.withLostAnswers("/statements", 0)
+			broken := &atomic.Bool{}
+			transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &brokenConn{Conn: conn, broken: broken, old: !broken.Load()}, nil
+			}}
+			defer transport.CloseIdleConnections()
+			base, _ := url.Parse(f.server.URL + "/chargewire")
+			client := NewClient(Config{BaseURL: base, Credentials: password, MaxAttempts: 4, HTTPClient: &http.Client{Transport: transport}})
+			session, err := client.OpenSession(context.Background(), nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			broken.Store(true)
+			body, _ := SubmitDocument("INSERT INTO t VALUES (1)", nil)
+			_, err = session.Submit(context.Background(), &Submission{Body: body, SQL: "INSERT INTO t VALUES (1)",
+				QueryTag: `{"job":"` + strings.Repeat("x", size) + `"}`})
+			assertMayHaveRun(t, err, *done)
+		})
 	}
 }

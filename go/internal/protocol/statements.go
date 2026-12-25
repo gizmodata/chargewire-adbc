@@ -222,14 +222,14 @@ func (s *Session) Status(ctx context.Context, ref StatementRef, wait time.Durati
 }
 
 // WaitDone long-polls until the statement reaches a terminal state. The server
-// had taken it, so when its session or the connection is lost before that, it may have run.
+// had taken it, so when the driver can't learn how it ended, it may have run.
 func (s *Session) WaitDone(ctx context.Context, ref StatementRef, doc *StatementDocument, poll time.Duration) (*StatementDocument, error) {
 	for !doc.State.Terminal() {
 		var err error
 		if doc, err = s.Status(ctx, ref, poll); err != nil {
 			if lost, ok := errors.AsType[*SessionLostError](err); ok {
 				lost.MayHaveRun = true
-			} else if _, ok := errors.AsType[*TransportError](err); ok {
+			} else if ctx.Err() == nil {
 				err = &UnansweredError{Err: err}
 			}
 			return nil, err

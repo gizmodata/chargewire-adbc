@@ -18,10 +18,10 @@ All notable changes to this project are documented here. The format follows
   repeat that Go's HTTP client sends on its own when a reused connection breaks. When a commit of a
   partitioned ingest is in that position, the error says so too. A request that the server never
   received can get the same error, because the driver can't always tell the two apart: after a 502 or
-  504 from a proxy, for example.
+  504 from a proxy, or when a connection it reused broke.
 - **Errors after a lost answer say so.** When a statement, ingest or commit fails because its answer was
-  lost and the server can't be reached, or signing in again fails, or the session of a statement that was
-  running is gone, the error has SQLSTATE `08007` too and says that it may have run. It had no
+  lost and the server can't be reached, or signing in again fails, or the driver can't learn how a
+  statement that was running ended, the error has SQLSTATE `08007` too and says that it may have run. It had no
   SQLSTATE, or the one of the later failure.
 
 ## [2.5.2] - 2026-11-20
