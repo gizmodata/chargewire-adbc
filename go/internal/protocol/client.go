@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/adbc-drivers/driverbase-go/driverbase/gadgets"
@@ -73,8 +74,17 @@ type Config struct {
 	// such a request again. It is separate from MaxAttempts: a resuming server
 	// is not a failing one.
 	ResumeTimeout time.Duration
-	UserAgent     string
-	Logger        *slog.Logger
+	// ConnectTimeout is how long the server may take to answer while
+	// connecting: discovery, and each request that signs in or opens a session
+	// (Request.Connecting). The latter wait at least HeldAnswer. 0: no limit.
+	// It never bounds other requests, a wait for a resuming server, or a
+	// person's browser sign-in.
+	ConnectTimeout time.Duration
+	// Explain, when set, says in the user's words why a request got no usable
+	// answer (TransportError.Explanation).
+	Explain   func(*Failure) string
+	UserAgent string
+	Logger    *slog.Logger
 	// Fallback, when set, is the spelling Discover tries next when the
 	// server answers discovery at BaseURL with 404: if the server describes
 	// itself in it at Fallback.Root (same scheme and host), the client speaks
@@ -96,7 +106,11 @@ type Client struct {
 	// Set only by Discover, before the client is shared.
 	dialect *Dialect
 
-	resumeTimeout time.Duration
+	resumeTimeout  time.Duration
+	connectTimeout time.Duration
+	explain        func(*Failure) string
+	// answered: the server at base has answered discovery.
+	answered atomic.Bool
 	// now and sleep are the clock the resume waits use (tests replace them).
 	now   func() time.Time
 	sleep func(ctx context.Context, d time.Duration) error
@@ -115,18 +129,20 @@ type Client struct {
 // NewClient returns a client for cfg.BaseURL.
 func NewClient(cfg Config) *Client {
 	client := &Client{
-		base:          cfg.BaseURL,
-		http:          cfg.HTTPClient,
-		credentials:   cfg.Credentials,
-		maxAttempts:   max(cfg.MaxAttempts, 1),
-		userAgent:     cfg.UserAgent,
-		resumeTimeout: max(cfg.ResumeTimeout, 0),
-		now:           time.Now,
-		sleep:         gadgets.SleepCtx,
-		logger:        cfg.Logger,
-		fallback:      cfg.Fallback,
-		token:         cfg.Credentials.AccessToken,
-		expiresAt:     TokenExpiry(cfg.Credentials.AccessToken),
+		base:           cfg.BaseURL,
+		http:           cfg.HTTPClient,
+		credentials:    cfg.Credentials,
+		maxAttempts:    max(cfg.MaxAttempts, 1),
+		userAgent:      cfg.UserAgent,
+		resumeTimeout:  max(cfg.ResumeTimeout, 0),
+		connectTimeout: max(cfg.ConnectTimeout, 0),
+		explain:        cfg.Explain,
+		now:            time.Now,
+		sleep:          gadgets.SleepCtx,
+		logger:         cfg.Logger,
+		fallback:       cfg.Fallback,
+		token:          cfg.Credentials.AccessToken,
+		expiresAt:      TokenExpiry(cfg.Credentials.AccessToken),
 	}
 	if client.http == nil {
 		client.http = http.DefaultClient
@@ -178,6 +194,12 @@ type Request struct {
 	// resumes on sign-in, for nobody. Nor is it sent again while the server
 	// resumes (server_resuming): a resuming server holds nothing to end.
 	NoRenew bool
+	// Connecting marks a request that is part of connecting (discovery,
+	// signing in, opening or attaching to a session): its answer must come
+	// within Config.ConnectTimeout. Send it with doJSON.
+	Connecting bool
+
+	watch *connectWatch // doJSON's, for a connecting request
 }
 
 // Do sends req and returns a 2xx response, whose body the caller closes. An
@@ -197,6 +219,22 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 	renewed := false
 	unanswered := false // an attempt so far may have reached the server, which didn't answer it
 	started := c.now()
+	server, _ := c.server(req)
+	var lastErr error // why the attempt before failed
+	// ended is the error when ctx ended: the caller's own, or the connect
+	// timeout's, which gives way to an earlier attempt's failure (a refused
+	// connection says more than the time spent on trying again).
+	ended := func() error {
+		stage := req.watch.stage(server)
+		timedOut := req.watch.timedOut(stage)
+		switch {
+		case timedOut == nil:
+			return ctx.Err()
+		case lastErr != nil:
+			return lastErr
+		}
+		return c.transportError(req, stage, timedOut)
+	}
 	for attempt := 1; ; attempt++ {
 		token := ""
 		switch {
@@ -205,7 +243,10 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			token = c.currentToken()
 		default:
 			var err error
-			if token, err = c.accessToken(ctx); err != nil {
+			req.watch.pause()
+			token, err = c.accessToken(ctx)
+			req.watch.run()
+			if err != nil {
 				return nil, outcomeUnknown(req, unanswered, err)
 			}
 		}
@@ -214,7 +255,7 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 		if req.Work {
 			attemptCtx = sent.watch(ctx)
 		}
-		resp, err := c.send(attemptCtx, req, token)
+		resp, err := c.send(req.watch.observe(attemptCtx), req, token)
 		if sent.unanswered(resp) {
 			unanswered = true
 		}
@@ -225,20 +266,25 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 		canRepeat := req.Body.Replayable() && attempt < maxAttempts
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, ended()
 			}
 			if refusal := tlsAlertProblem(err); refusal != nil {
 				// The server refused the client certificate at the handshake
 				// (§4.4): that refusal, not an unreachable server.
-				refusal.Detail += ": " + err.Error()
+				if c.explain != nil {
+					refusal.Detail = c.explain(&Failure{Err: err, Server: server, Refusal: refusal})
+				} else {
+					refusal.Detail += ": " + err.Error()
+				}
 				return nil, refusal
 			}
+			lastErr = c.transportError(req, req.watch.stage(server), err)
 			if !req.Idempotent || !canRepeat || permanent(err) {
-				return nil, outcomeUnknown(req, unanswered, &TransportError{Op: req.Method + " " + req.Path, Err: err})
+				return nil, outcomeUnknown(req, unanswered, lastErr)
 			}
 			c.logger.DebugContext(ctx, "retrying after transport error", "path", req.Path, "attempt", attempt, "error", err)
 			if err := gadgets.SleepCtx(ctx, backoff.Next()); err != nil {
-				return nil, err
+				return nil, ended()
 			}
 			continue
 		}
@@ -263,7 +309,11 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			}
 			c.logger.DebugContext(ctx, "server resuming; waiting to send the request again", "path", req.Path,
 				"wait", wait, "request_id", problem.RequestID)
-			if err := c.sleep(ctx, wait); err != nil {
+			req.watch.pause()
+			err := c.sleep(ctx, wait)
+			req.watch.answered()
+			req.watch.run()
+			if err != nil {
 				return nil, fmt.Errorf("%w (while waiting for the server to resume: %v)", err, problem)
 			}
 			attempt--
@@ -274,7 +324,10 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 			// send the request again, once (§4.2). This is not a retry of the
 			// operation, which the server refused before running it.
 			renewed = true
-			if err := c.renewToken(ctx, token); err != nil {
+			req.watch.pause()
+			err := c.renewToken(ctx, token)
+			req.watch.run()
+			if err != nil {
 				return nil, outcomeUnknown(req, unanswered, err)
 			}
 			attempt--
@@ -285,8 +338,9 @@ func (c *Client) Do(ctx context.Context, req *Request) (*http.Response, error) {
 				wait = backoff.Next()
 			}
 			c.logger.DebugContext(ctx, "retrying", "path", req.Path, "attempt", attempt, "status", resp.StatusCode, "code", problem.Code, "wait", wait)
+			lastErr = problem
 			if err := gadgets.SleepCtx(ctx, wait); err != nil {
-				return nil, err
+				return nil, ended()
 			}
 			continue
 		}
@@ -441,6 +495,13 @@ func (c *Client) send(ctx context.Context, req *Request, token string) (*http.Re
 
 // doJSON sends req and decodes a JSON answer into out (when out is non-nil).
 func (c *Client) doJSON(ctx context.Context, req *Request, out any) (*http.Response, error) {
+	if req.Connecting {
+		watch := c.watchConnecting(ctx, req)
+		defer watch.stop()
+		watched := *req // the watch is this call's alone
+		watched.watch = watch
+		ctx, req = watch.ctx, &watched
+	}
 	resp, err := c.Do(ctx, req)
 	if err != nil {
 		return nil, err
@@ -450,7 +511,24 @@ func (c *Client) doJSON(ctx context.Context, req *Request, out any) (*http.Respo
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp, nil
 	}
-	return resp, decodeInto(resp, out)
+	if err := decodeInto(resp, out); err != nil {
+		if timedOut := req.watch.timedOut(StageRequest); timedOut != nil {
+			return resp, c.transportError(req, StageRequest, timedOut)
+		}
+		if failed, ok := errors.AsType[*TransportError](err); ok && req.Connecting && c.explain != nil {
+			server, answered := c.server(req)
+			failed.Explanation = c.explain(&Failure{Err: failed.Err, Server: server, Answered: answered, Stage: StageAnswer,
+				RedirectedToTLS: redirectedToTLS(server, resp)})
+		}
+		return resp, err
+	}
+	return resp, nil
+}
+
+// redirectedToTLS reports an answer from an https URL to a request for a
+// plain HTTP server.
+func redirectedToTLS(server *url.URL, resp *http.Response) bool {
+	return server.Scheme == "http" && resp.Request != nil && resp.Request.URL.Scheme == "https"
 }
 
 // decodeInto decodes a JSON response body into out.
@@ -469,9 +547,17 @@ func decodeInto(resp *http.Response, out any) error {
 type TransportError struct {
 	Op  string
 	Err error
+	// Explanation, when set, is the whole error in the user's words, server
+	// and Err included (Config.Explain).
+	Explanation string
 }
 
-func (e *TransportError) Error() string { return e.Op + ": " + e.Err.Error() }
+func (e *TransportError) Error() string {
+	if e.Explanation != "" {
+		return e.Explanation
+	}
+	return e.Op + ": " + e.Err.Error()
+}
 func (e *TransportError) Unwrap() error { return e.Err }
 
 // Discover reads the discovery document (§3.1) and checks the server speaks
@@ -490,6 +576,9 @@ func (c *Client) Discover(ctx context.Context) (*Discovery, error) {
 		}
 	}
 	if err != nil {
+		if page, ok := errors.AsType[*Problem](err); ok && page.Code == CodeClientHTTPError && c.explain != nil {
+			page.Detail = c.explain(&Failure{Server: c.base, Stage: StageAnswer, Page: page})
+		}
 		return nil, err
 	}
 	want := ProtocolName
@@ -497,10 +586,11 @@ func (c *Client) Discover(ctx context.Context) (*Discovery, error) {
 		want = c.dialect.Protocol
 	}
 	if doc.Protocol != want {
-		return nil, fmt.Errorf("%s does not describe a Chargewire server (protocol %q)", c.base.Redacted(), doc.Protocol)
+		return nil, fmt.Errorf("%s does not describe a Chargewire server (protocol %q). Check the host and port", c.base.Redacted(), doc.Protocol)
 	}
 	for _, version := range doc.ProtocolVersions {
 		if version == "1" {
+			c.answered.Store(true)
 			return doc, nil
 		}
 	}
@@ -533,7 +623,8 @@ func (c *Client) discover(ctx context.Context, base *url.URL) (*Discovery, error
 			mu.Unlock()
 		},
 	}
-	req := &Request{Method: http.MethodGet, Path: "", Idempotent: true, Anonymous: true, Trace: trace, BaseURL: base}
+	req := &Request{Method: http.MethodGet, Path: "", Idempotent: true, Anonymous: true, Trace: trace, BaseURL: base,
+		Connecting: true}
 	if _, err := c.doJSON(ctx, req, doc); err != nil {
 		return nil, err
 	}
@@ -650,8 +741,11 @@ func (c *Client) signIn(ctx context.Context) error {
 		return err
 	}
 	answer := &tokenResponse{}
-	req := &Request{Method: http.MethodPost, Path: "/v1/auth/token", Body: body, Idempotent: true, Anonymous: true}
+	req := &Request{Method: http.MethodPost, Path: "/v1/auth/token", Body: body, Idempotent: true, Anonymous: true, Connecting: true}
 	if _, err := c.doJSON(ctx, req, answer); err != nil {
+		if refusal, ok := errors.AsType[*Problem](err); ok && refusal.Code == CodeInvalidCredentials {
+			refusal.Detail += missingCredentials(grant)
+		}
 		return err
 	}
 	if answer.AccessToken == "" || !strings.EqualFold(answer.TokenType, "bearer") {
@@ -668,6 +762,23 @@ func (c *Client) signIn(ctx context.Context) error {
 		c.expiresAt = now.Add(lifetime)
 	}
 	return nil
+}
+
+// missingCredentials says which part of a refused password grant was never
+// given. Only the server can refuse it: one may accept an empty password.
+func missingCredentials(grant map[string]string) string {
+	if grant["grant_type"] != GrantPassword {
+		return ""
+	}
+	switch user, password := grant["username"] != "", grant["password"] != ""; {
+	case user && !password:
+		return "; no password was given (option password)"
+	case !user && password:
+		return "; no user name was given (option username)"
+	case !user:
+		return "; no user name and no password were given (options username and password)"
+	}
+	return ""
 }
 
 // CurrentToken is the access token the client sends, renewed first when it

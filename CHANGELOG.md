@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Connecting no longer waits forever**: `chargewire.connect.timeout_seconds` (Python
+  `connect(connect_timeout=...)`, `DatabaseOptions.CONNECT_TIMEOUT`), 30 seconds unless set, `0` for no
+  limit. A server that accepted the connection and never answered used to hang `connect()` for
+  good (or 41 seconds at the TLS handshake). It covers the TCP connection, TLS and the first request,
+  then each request that signs in or opens the session (at least 30 seconds each, because a
+  server that is resuming may hold them); it never cuts short a statement, the wait for a
+  resuming server, or a person's browser sign-in. A server that took the request and didn't answer is
+  a timeout error (`StatusTimeout`).
+
+### Changed
+
+- **Connection errors say what is wrong and which option fixes it**, and name the server: nothing
+  listening, an unknown host name, TLS on one side only (it was `EOF`), another web server on the port
+  (it was a JSON decoding error), and certificates that are untrusted, expired, not valid yet or for
+  another name. Go's own error follows in brackets. Statuses and exception types are as before.
+- **A refused sign-in says when no password (or user name) was given.**
+- **Python: a problem with a certificate or key argument names the argument**, and text that isn't PEM is
+  refused without repeating it: a private key without its `BEGIN` line was taken for a file's path
+  and shown in the error.
+- **For drivers built on this one**: errors name options as `Host` spells them (`acme.tls.root_certs`), and
+  `Host.BrowserSignIn` takes `OptionConnectTimeout`.
+
 ## [2.5.3] - 2026-12-24
 
 ### Fixed

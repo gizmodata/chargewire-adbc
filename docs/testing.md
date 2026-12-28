@@ -3,9 +3,9 @@
 | Suite | Where | Needs a server | Tests |
 |---|---|---|---|
 | Go protocol unit | `go/internal/protocol/*_test.go` | no (httptest fake; a TLS one for the certificate_required alert) | 78 |
-| Go driver unit | `go/chargewire/*_test.go` without the `integration` tag (`unit_test.go`, `errors_unit_test.go`, `fakeserver_test.go`, `attach_unit_test.go`, `hook_unit_test.go`, `resume_unit_test.go`, `browser_unit_test.go`, `mtls_unit_test.go`, `token_unit_test.go`, …) | no (in-process fakes; a TLS one for certificate sign-in) | 96 |
+| Go driver unit | `go/chargewire/*_test.go` without the `integration` tag (`unit_test.go`, `errors_unit_test.go`, `fakeserver_test.go`, `attach_unit_test.go`, `hook_unit_test.go`, `resume_unit_test.go`, `browser_unit_test.go`, `mtls_unit_test.go`, `token_unit_test.go`, `connect_errors_test.go`, …) | no (in-process fakes; a TLS one for certificate sign-in) | 122 |
 | Go live | `go/chargewire/*_integration_test.go` (tag `integration`) | yes | 124 |
-| Python unit | `python/tests/test_connect_unit.py`, `test_c_abi_unit.py`, `test_dbapi_exceptions_unit.py`, `test_lazy_connect_unit.py`, `test_resume_unit.py` | no (the C-ABI test needs the built library) | 39 |
+| Python unit | `python/tests/test_connect_unit.py`, `test_c_abi_unit.py`, `test_dbapi_exceptions_unit.py`, `test_lazy_connect_unit.py`, `test_resume_unit.py`, `test_connect_errors_unit.py` | no (those through the driver need the built library) | 51 |
 | Python live | `python/tests/test_integration.py`, `test_cancel_integration.py`, `test_polish_integration.py`, `test_error_classes_integration.py`, `test_browser_integration.py`, `test_legacy_integration.py` | yes | 113 |
 | ADBC validation (conformance) | `validation/` ([adbc-drivers/validation](https://github.com/adbc-drivers/validation), pinned; a test dependency only) | yes (a Hardcharger server of its own: `validation/README.md`) | 332 passed, 4 skipped, 2 expected failures |
 
@@ -134,4 +134,8 @@ before it and runs through a `server_resuming` wait; a wrong password fails that
 not the connect; without `state` connecting signs in at once; one database whose server stops
 between Opens reads discovery again and opens lazily, and one whose server started signs in at
 Open; a connection opened after a stop that revoked the database's token signs in afresh, while
-one from before the stop doesn't sign in again).
+one from before the stop doesn't sign in again). `connect_errors_test.go` makes connecting fail in each way it can
+(stub listeners on free ports: nothing listening, silent before and after the TLS handshake and in the
+middle of an answer, TLS on one side only, another web server, each kind of bad certificate) and checks the
+message and status, that no message shows a secret, and that the connect timeout leaves a long
+statement, a resuming server and a browser sign-in alone.

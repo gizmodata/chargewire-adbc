@@ -58,7 +58,7 @@ func (c *Client) StartBrowserSignIn(ctx context.Context, returnTo string) (*Brow
 		return nil, err
 	}
 	flow := &BrowserFlow{}
-	req := &Request{Method: http.MethodPost, Path: "/v1/auth/oauth/flows", Body: body, Anonymous: true}
+	req := &Request{Method: http.MethodPost, Path: "/v1/auth/oauth/flows", Body: body, Anonymous: true, Connecting: true}
 	if _, err := c.doJSON(ctx, req, flow); err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func (c *Client) PollBrowserSignIn(ctx context.Context, flow *BrowserFlow) (*Bro
 	}
 	state := &BrowserFlowState{}
 	req := &Request{Method: http.MethodPost, Path: "/v1/auth/oauth/flows/" + url.PathEscape(flow.FlowID),
-		Body: body, Anonymous: true, MaxAttempts: 1}
+		Body: body, Anonymous: true, MaxAttempts: 1, Connecting: true}
 	if _, err := c.doJSON(ctx, req, state); err != nil {
 		return nil, err
 	}

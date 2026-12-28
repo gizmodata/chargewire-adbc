@@ -143,7 +143,8 @@ func TestFakeHeldSignInSucceeds(t *testing.T) {
 		}
 		return false
 	})
-	db := openFakeDatabase(t, f, nil)
+	// Nor may a connect timeout shorter than the hold.
+	db := openFakeDatabase(t, f, map[string]string{OptionConnectTimeout: "2"})
 	start := time.Now()
 	cnxn, err := db.Open(context.Background())
 	if err != nil {

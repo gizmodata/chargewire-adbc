@@ -60,8 +60,9 @@ func TestRenamedOptionTable(t *testing.T) {
 			}
 		}
 	}
-	if len(knownOptions) != 27 {
-		t.Errorf("knownOptions has %d entries; the table above lists 27", len(knownOptions))
+	// The 27 of the table, and OptionConnectTimeout, which never had an old name.
+	if len(knownOptions) != 28 {
+		t.Errorf("knownOptions has %d entries, want 28", len(knownOptions))
 	}
 	for _, key := range []string{
 		OptionQueryTag, "uri", "adbc.connection.readonly", "adbc.statement.bind_by_name",

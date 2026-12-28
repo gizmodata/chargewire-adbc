@@ -103,7 +103,8 @@ func TestPlainHTTPServerGetsAHintAndNoCredentials(t *testing.T) {
 			t.Fatalf("%s: a TLS connection to a plain-HTTP server opened", tc.uri(addr))
 		}
 		want := "[chargewire] The server at " + addr + " speaks plain HTTP, not TLS. " + tc.advice +
-			" to connect without encryption."
+			" to connect without encryption (the password is then sent unencrypted), or check the port. " +
+			"[http: server gave HTTP response to HTTPS client]"
 		var adbcErr adbc.Error
 		if !errors.As(err, &adbcErr) || adbcErr.Code != adbc.StatusIO || adbcErr.Msg != want {
 			t.Fatalf("%s: error %q (status %v), want %q", tc.uri(addr), err, adbcErr.Code, want)

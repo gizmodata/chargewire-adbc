@@ -48,7 +48,8 @@ def test_tls_to_a_plain_http_server_says_to_turn_tls_off(chargewire_server, reco
     assert error.value.status_code == adbc_driver_manager.AdbcStatusCode.IO
     assert str(error.value).endswith(
         f"[chargewire] The server at 127.0.0.1:{port} speaks plain HTTP, not TLS. "
-        "Add ?tls=false to the URI to connect without encryption."
+        "Add ?tls=false to the URI to connect without encryption (the password is then sent "
+        "unencrypted), or check the port. [http: server gave HTTP response to HTTPS client]"
     )
     sent = log.read_bytes()
     assert sent[:1] == b"\x16", sent[:40]  # a TLS hello, and nothing else

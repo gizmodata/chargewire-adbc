@@ -90,8 +90,8 @@ type BrowserSignInResult struct {
 }
 
 // BrowserSignIn runs a browser sign-in against the server the options name:
-// the uri, the chargewire.tls.* options and OptionResumeTimeout, as for
-// a database. It fails with
+// the uri, the chargewire.tls.* options, OptionConnectTimeout and
+// OptionResumeTimeout, as for a database. It fails with
 // StatusUnauthenticated when the server doesn't offer browser sign-in, the
 // person or the identity provider refused, or the server refused who signed
 // in (with the server's detail); StatusTimeout after timeout (0: the
@@ -111,11 +111,15 @@ func (h *Host) BrowserSignIn(ctx context.Context, options map[string]string, ope
 		return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[%s] %v", driverName, err)}
 	}
 	var tls tlsOptions
-	resumeTimeout := protocol.DefaultResumeTimeout
+	resumeTimeout, connectTimeout := protocol.DefaultResumeTimeout, protocol.DefaultConnectTimeout
 	for key, value := range options {
 		switch key {
 		case OptionResumeTimeout:
 			if resumeTimeout, err = parseResumeTimeout(value); err != nil {
+				return nil, err
+			}
+		case OptionConnectTimeout:
+			if connectTimeout, err = parseConnectTimeout(value); err != nil {
 				return nil, err
 			}
 		case OptionTLSSkipVerify:
@@ -132,19 +136,18 @@ func (h *Host) BrowserSignIn(ctx context.Context, options map[string]string, ope
 			tls.serverName = value
 		}
 	}
-	transport, err := transportFor(base, tls)
+	transport, err := transportFor(base, tls, connectTimeout, h)
 	if err != nil {
 		return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[%s] %v", driverName, err)}
 	}
 	defer transport.CloseIdleConnections()
 	client := protocol.NewClient(protocol.Config{BaseURL: base, HTTPClient: &http.Client{Transport: transport},
-		MaxAttempts: defaultMaxAttempts, ResumeTimeout: resumeTimeout, UserAgent: userAgent(), Fallback: fallbackFor(base)})
+		MaxAttempts: defaultMaxAttempts, ResumeTimeout: resumeTimeout, ConnectTimeout: connectTimeout,
+		Explain:   (&connectAdvice{host: h, rawURI: options[adbc.OptionKeyURI], tls: tls, proxy: transport.Proxy}).explain,
+		UserAgent: userAgent(), Fallback: fallbackFor(base)})
 	discovery, err := client.Discover(ctx)
 	if err != nil {
-		if hint := plainHTTPError(err, options[adbc.OptionKeyURI], base); hint != nil {
-			return nil, hint
-		}
-		return nil, wrapError(err, "connecting to "+base.Redacted())
+		return nil, connectError(err, base)
 	}
 	return runBrowserSignIn(ctx, client, discovery, open, timeout)
 }
@@ -157,8 +160,8 @@ func runBrowserSignIn(ctx context.Context, client *protocol.Client, discovery *p
 	open BrowserOpener, timeout time.Duration) (*BrowserSignInResult, error) {
 	if !discovery.Has(protocol.CapabilityOAuthBrowser) {
 		return nil, adbc.Error{Code: adbc.StatusUnauthenticated,
-			Msg: fmt.Sprintf("[%s] the server does not offer browser sign-in (capability %s); sign in another way",
-				driverName, protocol.CapabilityOAuthBrowser)}
+			Msg: fmt.Sprintf("[%s] browser sign-in at %s: the server does not offer browser sign-in (capability %s); sign in another way",
+				driverName, serverName(client.BaseURL()), protocol.CapabilityOAuthBrowser)}
 	}
 	if timeout <= 0 {
 		timeout = DefaultBrowserSignInTimeout
@@ -172,13 +175,13 @@ func runBrowserSignIn(ctx context.Context, client *protocol.Client, discovery *p
 		switch {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			return adbc.Error{Code: adbc.StatusTimeout,
-				Msg: fmt.Sprintf("[%s] browser sign-in: not completed within %s", driverName, timeout)}
+				Msg: fmt.Sprintf("[%s] browser sign-in at %s: not completed within %s", driverName, serverName(client.BaseURL()), timeout)}
 		case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
 			return adbc.Error{Code: adbc.StatusCancelled, Msg: fmt.Sprintf("[%s] browser sign-in: cancelled", driverName)}
 		case protocol.HasCode(err, protocol.CodeFlowNotFound):
 			return wrapError(err, "browser sign-in (it expired or was already collected)")
 		}
-		return wrapError(err, "browser sign-in")
+		return serverError(err, client, "browser sign-in", "at")
 	}
 
 	flow, err := client.StartBrowserSignIn(ctx, "")

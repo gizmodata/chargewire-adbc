@@ -131,7 +131,8 @@ func TestIntegrationTLSToAPlainHTTPServerSaysToTurnTLSOff(t *testing.T) {
 	}
 	defer db.Close(context.Background())
 	_, err = db.Open(context.Background())
-	want := "[chargewire] The server at " + proxy.addr() + " speaks plain HTTP, not TLS. Add ?tls=false to the URI to connect without encryption."
+	want := "[chargewire] The server at " + proxy.addr() + " speaks plain HTTP, not TLS. Add ?tls=false to the URI to " +
+		"connect without encryption (the password is then sent unencrypted), or check the port. [http: server gave HTTP response to HTTPS client]"
 	var adbcErr adbc.Error
 	if !errors.As(err, &adbcErr) || adbcErr.Code != adbc.StatusIO || adbcErr.Msg != want {
 		t.Fatalf("error %v, want %q", err, want)

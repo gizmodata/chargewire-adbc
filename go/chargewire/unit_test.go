@@ -362,13 +362,13 @@ func TestDatabaseOptions(t *testing.T) {
 }
 
 func TestTLSConfig(t *testing.T) {
-	if _, err := (tlsOptions{clientCert: "x"}).config(); err == nil {
+	if _, err := (tlsOptions{clientCert: "x"}).config(nil); err == nil {
 		t.Error("a client certificate without its key was accepted")
 	}
-	if _, err := (tlsOptions{rootCerts: "nonsense"}).config(); err == nil {
+	if _, err := (tlsOptions{rootCerts: "nonsense"}).config(nil); err == nil {
 		t.Error("root certificates without a PEM block were accepted")
 	}
-	config, err := (tlsOptions{}).config()
+	config, err := (tlsOptions{}).config(nil)
 	if err != nil || config.InsecureSkipVerify || config.MinVersion < 0x0303 {
 		t.Errorf("default TLS config %+v, %v", config, err)
 	}

@@ -260,7 +260,7 @@ const (
 // certificate into that refusal's code (§4.4), so it is not reported as a
 // server that could not be reached. Other errors give nil.
 func tlsAlertProblem(err error) *Problem {
-	alert, ok := tlsAlert(err)
+	alert, ok := TLSAlert(err)
 	if !ok {
 		return nil
 	}
@@ -275,10 +275,10 @@ func tlsAlertProblem(err error) *Problem {
 	return nil
 }
 
-// tlsAlert finds the TLS alert a peer sent. crypto/tls reports one received
+// TLSAlert finds the TLS alert a peer sent. crypto/tls reports one received
 // over TCP as a net.OpError ("remote error") around its unexported alert
 // type, a uint8; QUIC and handshake errors wrap tls.AlertError.
-func tlsAlert(err error) (uint8, bool) {
+func TLSAlert(err error) (uint8, bool) {
 	var op *net.OpError
 	if errors.As(err, &op) && op.Op == "remote error" && op.Err != nil {
 		value := reflect.ValueOf(op.Err)

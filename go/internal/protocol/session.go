@@ -301,7 +301,7 @@ func (c *Client) AttachSession(ctx context.Context, id string) (*Session, error)
 		return nil, errors.New("no session id to attach to")
 	}
 	doc := &SessionDocument{}
-	req := &Request{Method: http.MethodGet, Path: sessionPath(id), Idempotent: true}
+	req := &Request{Method: http.MethodGet, Path: sessionPath(id), Idempotent: true, Connecting: true}
 	if _, err := c.doJSON(ctx, req, doc); err != nil {
 		return nil, err
 	}
@@ -328,7 +328,7 @@ func (s *Session) create(ctx context.Context) (*SessionDocument, error) {
 	// Creating a session is not idempotent, but a retry after a lost answer
 	// only leaves an unused session behind, which the server evicts when idle.
 	doc := &SessionDocument{}
-	req := &Request{Method: http.MethodPost, Path: "/v1/sessions", Body: body, Idempotent: true}
+	req := &Request{Method: http.MethodPost, Path: "/v1/sessions", Body: body, Idempotent: true, Connecting: true}
 	if _, err := s.client.doJSON(ctx, req, doc); err != nil {
 		return nil, err
 	}

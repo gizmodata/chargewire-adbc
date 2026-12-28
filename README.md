@@ -100,8 +100,14 @@ docs/                design notes and the test inventory
 TLS is verified unless `chargewire.tls.skip_verify` is set explicitly. Credentials never go
 in the URI; a URI with user info is refused. A TLS URI pointed at a plain-HTTP server fails
 at once, before anything but the TLS hello is sent, with `The server at HOST:PORT speaks plain
-HTTP, not TLS. Add ?tls=false to the URI to connect without encryption.` (for an `https://`
+HTTP, not TLS. Add ?tls=false to the URI to connect without encryption …` (for an `https://`
 URI: use `http://`); the driver never falls back to plaintext by itself.
+
+Connecting gives up when the server doesn't answer for 30 seconds
+(`chargewire.connect.timeout_seconds`; see "Connecting" under How it behaves), and an error says
+what is wrong (a host name that doesn't exist, nothing listening, TLS on one side only, a
+certificate that is untrusted, expired or for another name, another web server on the port), names
+the server, and names the option that fixes it.
 
 Closing a connection ends its server session as a courtesy: when the server has stopped or
 doesn't answer, `Close` still succeeds (within 5 seconds) and releases everything the driver
@@ -257,6 +263,7 @@ Database options (with the standard `uri`, `username`, `password` and `adbc.tele
 | `chargewire.auth.access_token_expires_at` | | Read-only: when that token expires, RFC 3339 UTC (`2026-10-20T15:14:13Z`), from the token response's `expires_in` or the token's own `exp`; `""` when unknown |
 | `chargewire.auth.subject_token` | | An identity provider's token for the `token_exchange` grant |
 | `chargewire.retry.max_attempts` | `4` | Sends of a request that is safe to repeat, first included |
+| `chargewire.connect.timeout_seconds` | `30` | Seconds (fractions allowed) that connecting waits for the server to answer (see "Connecting" under How it behaves); `0`: no limit |
 | `chargewire.retry.resume_timeout_seconds` | `600` | Seconds (fractions allowed) to keep sending a request again while the server answers `server_resuming`, a stopped server starting again (see "A resuming server" under How it behaves); `0`: return the error at once |
 | `chargewire.session.reconnect` | `true` | Replace a session the server lost (see below) |
 | `chargewire.session.id` | | Attach every connection to this existing session instead of creating one ([below](#attaching-to-an-existing-session)) |
@@ -440,11 +447,18 @@ Route by something both clients send, or connect both to the instance's own addr
   `Retry-After`), up to `retry.max_attempts` sends. Commit and rollback are never retried.
   Uploads up to 16 MiB are kept in memory so they can be retried; larger ones stream
   (chunked) and are sent once.
+- **Connecting** waits up to `chargewire.connect.timeout_seconds` (30) for the TCP connection, TLS
+  and the first request (discovery) together, tries included, and then again for each request that
+  signs in or opens the session. Those wait at least 30 seconds even when the option is lower,
+  because a server that is resuming may hold their answers for up to 25. A server that accepted
+  the connection and didn't answer in time is `StatusTimeout`; one that couldn't be reached is
+  `StatusIO`. The option never cuts short a statement, the wait for a resuming server, or a
+  person at the browser sign-in page. A Go context's deadline applies as well, whichever ends first.
 - **A resuming server.** A stopped server that is starting again because a client connected
   (or something standing in for it while it starts) answers `server_resuming` (503) to any
   request but discovery and health, and may hold a request, the sign-in above all, for up to
-  25 s before it answers; the driver sets no per-request time limit that would cut a held
-  request short. On `server_resuming` the driver waits the answer's `Retry-After` (3 s when
+  25 s before it answers; no time limit of the driver's is short enough to cut a held
+  request off. On `server_resuming` the driver waits the answer's `Retry-After` (3 s when
   it has none, at least 1 s and at most 60 s) and sends the same request again, every request, the sign-in
   included, and not counted against `retry.max_attempts`, until `resume_timeout` (default
   600 s, counted from the request's first send) would pass before the next send. Then the

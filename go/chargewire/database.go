@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -35,8 +37,10 @@ type databaseImpl struct {
 	maxAttempts int
 	// resumeTimeout is OptionResumeTimeout.
 	resumeTimeout time.Duration
-	reconnect     bool
-	defaults      execOptions
+	// connectTimeout is OptionConnectTimeout.
+	connectTimeout time.Duration
+	reconnect      bool
+	defaults       execOptions
 	// attachSession is the session every connection attaches to
 	// (OptionSessionID); "" creates one per connection.
 	attachSession string
@@ -77,7 +81,7 @@ func newDatabase(ctx context.Context, driver *driverbase.DriverImplBase, host *H
 	// Each database learns its own server's vendor name and version.
 	base.DriverInfo = cloneDriverInfo(driver.DriverInfo)
 	db := &databaseImpl{DatabaseImplBase: base, host: host, maxAttempts: defaultMaxAttempts,
-		resumeTimeout: protocol.DefaultResumeTimeout, reconnect: true,
+		resumeTimeout: protocol.DefaultResumeTimeout, connectTimeout: protocol.DefaultConnectTimeout, reconnect: true,
 		defaults: defaultExecOptions()}
 	for key, value := range host.CurrentOptions(opts) {
 		if err := db.SetOption(ctx, key, value); err != nil {
@@ -190,6 +194,12 @@ func (d *databaseImpl) SetOption(ctx context.Context, key, value string) error {
 			return err
 		}
 		d.resumeTimeout = timeout
+	case OptionConnectTimeout:
+		timeout, err := parseConnectTimeout(value)
+		if err != nil {
+			return err
+		}
+		d.connectTimeout = timeout
 	case OptionSessionReconnect:
 		b, err := parseBool(key, value)
 		if err != nil {
@@ -228,7 +238,7 @@ var databaseOptionKeys = map[string]bool{
 	OptionAuthType: true, OptionOAuthBrowser: true, OptionOAuthTimeoutSeconds: true,
 	OptionAccessToken: true, OptionSubjectToken: true,
 	OptionTLSSkipVerify: true, OptionTLSRootCerts: true, OptionTLSClientCert: true, OptionTLSClientKey: true,
-	OptionTLSServerName: true, OptionRetryMaxAttempts: true, OptionResumeTimeout: true,
+	OptionTLSServerName: true, OptionRetryMaxAttempts: true, OptionResumeTimeout: true, OptionConnectTimeout: true,
 	OptionSessionReconnect: true, OptionSessionID: true, OptionSessionCloseOnRelease: true,
 }
 
@@ -262,6 +272,8 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return strconv.Itoa(d.maxAttempts), nil
 	case OptionResumeTimeout:
 		return strconv.FormatFloat(d.resumeTimeout.Seconds(), 'f', -1, 64), nil
+	case OptionConnectTimeout:
+		return strconv.FormatFloat(d.connectTimeout.Seconds(), 'f', -1, 64), nil
 	case OptionSessionReconnect:
 		return strconv.FormatBool(d.reconnect), nil
 	case OptionSessionID:
@@ -331,7 +343,7 @@ func (d *databaseImpl) Open(ctx context.Context) (cnxn adbc.ConnectionWithContex
 	lazy := discovery.Stopped()
 	if !fresh {
 		if lazy, err = client.ServerStopped(ctx); err != nil {
-			return nil, wrapError(err, "reading the server's state")
+			return nil, serverError(err, client, "reading the server's state", "at")
 		}
 	}
 	if lazy {
@@ -346,7 +358,7 @@ func (d *databaseImpl) Open(ctx context.Context) (cnxn adbc.ConnectionWithContex
 	}
 	session, err := client.OpenSessionWithHook(ctx, sessionOptions, d.reconnect, newSessionHook(ctx))
 	if err != nil {
-		return nil, wrapError(err, "opening a session")
+		return nil, serverError(err, client, "opening a session", "on")
 	}
 	return newConnection(d, client, discovery, session, d.closeOnReleaseOr(true)), nil
 }
@@ -401,27 +413,26 @@ func (d *databaseImpl) connect(ctx context.Context) (*protocol.Client, *protocol
 		return nil, nil, false, err
 	}
 	client := protocol.NewClient(protocol.Config{
-		BaseURL:       base,
-		HTTPClient:    &http.Client{Transport: transport},
-		Credentials:   d.credentials,
-		MaxAttempts:   d.maxAttempts,
-		ResumeTimeout: d.resumeTimeout,
-		UserAgent:     userAgent(),
-		Logger:        d.Logger,
-		Fallback:      fallbackFor(base),
+		BaseURL:        base,
+		HTTPClient:     &http.Client{Transport: transport},
+		Credentials:    d.credentials,
+		MaxAttempts:    d.maxAttempts,
+		ResumeTimeout:  d.resumeTimeout,
+		ConnectTimeout: d.connectTimeout,
+		Explain:        (&connectAdvice{host: d.host, rawURI: d.uri, tls: d.tls, proxy: transport.Proxy}).explain,
+		UserAgent:      userAgent(),
+		Logger:         d.Logger,
+		Fallback:       fallbackFor(base),
 	})
 	discovery, err := client.Discover(ctx)
 	if err != nil {
 		transport.CloseIdleConnections()
-		if hint := plainHTTPError(err, d.uri, base); hint != nil {
-			return nil, nil, false, hint
-		}
-		return nil, nil, false, wrapError(err, "connecting to "+base.Redacted())
+		return nil, nil, false, connectError(err, base)
 	}
 	if d.credentials.ClientCertificate && !discovery.Has(protocol.CapabilityMTLSIdentity) {
 		transport.CloseIdleConnections()
-		return nil, nil, false, d.ErrorHelper.Unauthenticated("the server does not offer client certificate sign-in (capability %s): it needs TLS with client CAs and must list the %s grant (it offers %v)",
-			protocol.CapabilityMTLSIdentity, protocol.GrantClientCertificate, discovery.Auth.GrantTypes)
+		return nil, nil, false, d.ErrorHelper.Unauthenticated("signing in to %s: the server does not offer client certificate sign-in (capability %s): it needs TLS with client CAs and must list the %s grant (it offers %v)",
+			serverName(base), protocol.CapabilityMTLSIdentity, protocol.GrantClientCertificate, discovery.Auth.GrantTypes)
 	}
 	if d.browserSignIn {
 		signedIn, err := runBrowserSignIn(ctx, client, discovery, openBrowser(d.browserCommand), d.browserTimeout)
@@ -433,14 +444,15 @@ func (d *databaseImpl) connect(ctx context.Context) (*protocol.Client, *protocol
 	} else {
 		if grant := d.grantType(); grant != "" && !discovery.SupportsGrant(grant) {
 			transport.CloseIdleConnections()
-			return nil, nil, false, d.ErrorHelper.Unauthenticated("the server does not accept the %s grant (it offers %v)", grant, discovery.Auth.GrantTypes)
+			return nil, nil, false, d.ErrorHelper.Unauthenticated("signing in to %s: the server does not accept the %s grant (it offers %v)",
+				serverName(base), grant, discovery.Auth.GrantTypes)
 		}
 		// A stopped server starts when someone signs in: sign in at the
 		// first request that does work instead (Open).
 		if !discovery.Stopped() {
 			if err := client.Authenticate(ctx); err != nil {
 				transport.CloseIdleConnections()
-				return nil, nil, false, wrapError(err, "signing in")
+				return nil, nil, false, serverError(err, client, "signing in", "to")
 			}
 		}
 	}
@@ -452,18 +464,28 @@ func (d *databaseImpl) connect(ctx context.Context) (*protocol.Client, *protocol
 	return client, discovery, true, nil
 }
 
-// parseResumeTimeout reads OptionResumeTimeout: seconds, 0 or more.
+// parseResumeTimeout reads OptionResumeTimeout.
 func parseResumeTimeout(value string) (time.Duration, error) {
+	return parseSeconds(OptionResumeTimeout, value, "don't wait for a resuming server")
+}
+
+// parseConnectTimeout reads OptionConnectTimeout.
+func parseConnectTimeout(value string) (time.Duration, error) {
+	return parseSeconds(OptionConnectTimeout, value, "no limit")
+}
+
+// parseSeconds reads an option's seconds, 0 or more.
+func parseSeconds(key, value, zero string) (time.Duration, error) {
 	seconds, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-	if err != nil || seconds < 0 || math.IsInf(seconds, 0) || math.IsNaN(seconds) || seconds > maxResumeTimeoutSeconds {
-		return 0, invalidOption(OptionResumeTimeout, value, "a number of seconds, 0 or more (0: don't wait for a resuming server)")
+	if err != nil || seconds < 0 || math.IsInf(seconds, 0) || math.IsNaN(seconds) || seconds > maxTimeoutSeconds {
+		return 0, invalidOption(key, value, "a number of seconds, 0 or more (0: "+zero+")")
 	}
 	return time.Duration(seconds * float64(time.Second)), nil
 }
 
-// maxResumeTimeoutSeconds keeps OptionResumeTimeout within a time.Duration
-// (a year is far more than any resume).
-const maxResumeTimeoutSeconds = 365 * 24 * 3600
+// maxTimeoutSeconds keeps a timeout within a time.Duration (a year is far more
+// than any of them).
+const maxTimeoutSeconds = 365 * 24 * 3600
 
 // signInThroughTheBrowserAgain runs the database's browser sign-in again for a
 // connection opened while the server was stopped whose first request found
@@ -542,7 +564,7 @@ func (d *databaseImpl) checkCredentials(base *url.URL) error {
 		for _, credential := range []struct {
 			name, value string
 		}{{adbc.OptionKeyUsername, c.Username}, {adbc.OptionKeyPassword, c.Password},
-			{OptionSubjectToken, c.SubjectToken}, {OptionAccessToken, c.AccessToken}} {
+			{d.host.spelling(OptionSubjectToken), c.SubjectToken}, {d.host.spelling(OptionAccessToken), c.AccessToken}} {
 			if credential.value != "" {
 				given = append(given, credential.name)
 			}
@@ -560,7 +582,7 @@ func (d *databaseImpl) checkCredentials(base *url.URL) error {
 	for _, credential := range []struct {
 		name, value string
 	}{{adbc.OptionKeyUsername, c.Username}, {adbc.OptionKeyPassword, c.Password},
-		{OptionSubjectToken, c.SubjectToken}, {OptionAccessToken, c.AccessToken}} {
+		{d.host.spelling(OptionSubjectToken), c.SubjectToken}, {d.host.spelling(OptionAccessToken), c.AccessToken}} {
 		if credential.value != "" {
 			given = append(given, credential.name)
 		}
@@ -571,7 +593,7 @@ func (d *databaseImpl) checkCredentials(base *url.URL) error {
 	}
 	if d.tls.clientCert == "" || d.tls.clientKey == "" {
 		return d.ErrorHelper.InvalidArgument("%s=%s needs a client certificate: set %s and %s",
-			OptionAuthType, AuthTypeClientCertificate, OptionTLSClientCert, OptionTLSClientKey)
+			OptionAuthType, AuthTypeClientCertificate, d.host.spelling(OptionTLSClientCert), d.host.spelling(OptionTLSClientKey))
 	}
 	if base.Scheme != "https" {
 		return d.ErrorHelper.InvalidArgument("%s=%s needs TLS, but the uri %s is plain HTTP",
@@ -581,7 +603,7 @@ func (d *databaseImpl) checkCredentials(base *url.URL) error {
 }
 
 func (d *databaseImpl) newTransport(base *url.URL) (*http.Transport, error) {
-	transport, err := transportFor(base, d.tls)
+	transport, err := transportFor(base, d.tls, d.connectTimeout, d.host)
 	if err != nil {
 		return nil, d.ErrorHelper.InvalidArgument("%s", err)
 	}
@@ -589,9 +611,16 @@ func (d *databaseImpl) newTransport(base *url.URL) (*http.Transport, error) {
 }
 
 // transportFor is the HTTP transport for a server at base with these TLS
-// options.
-func transportFor(base *url.URL, options tlsOptions) (*http.Transport, error) {
+// options and OptionConnectTimeout.
+func transportFor(base *url.URL, options tlsOptions, connectTimeout time.Duration, host *Host) (*http.Transport, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	// Go's 10 seconds for the TLS handshake stand (a lost one is tried again
+	// within the connect timeout) unless the option asks for less, more than its
+	// default, or no limit.
+	if connectTimeout < transport.TLSHandshakeTimeout || connectTimeout > protocol.DefaultConnectTimeout {
+		transport.TLSHandshakeTimeout = connectTimeout
+	}
 	// A split result is read over one connection per partition (§6.10).
 	transport.MaxIdleConnsPerHost = maxResultPartitions
 	if base.Scheme == "http" {
@@ -600,7 +629,7 @@ func transportFor(base *url.URL, options tlsOptions) (*http.Transport, error) {
 		}
 		return transport, nil
 	}
-	config, err := options.config()
+	config, err := options.config(host)
 	if err != nil {
 		return nil, err
 	}
@@ -609,8 +638,9 @@ func transportFor(base *url.URL, options tlsOptions) (*http.Transport, error) {
 }
 
 // config builds the TLS configuration. Certificates are verified unless
-// skip_verify is set explicitly.
-func (o tlsOptions) config() (*tls.Config, error) {
+// skip_verify is set explicitly. Errors name options as host spells them, and
+// never repeat a value: it may be a private key.
+func (o tlsOptions) config(host *Host) (*tls.Config, error) {
 	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: o.serverName}
 	if o.skipVerify {
 		config.InsecureSkipVerify = true
@@ -618,21 +648,41 @@ func (o tlsOptions) config() (*tls.Config, error) {
 	if o.rootCerts != "" {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM([]byte(o.rootCerts)) {
-			return nil, fmt.Errorf("%s holds no PEM certificate", OptionTLSRootCerts)
+			return nil, fmt.Errorf("%s holds no PEM certificate%s", host.spelling(OptionTLSRootCerts), pemText)
 		}
 		config.RootCAs = pool
 	}
 	if (o.clientCert == "") != (o.clientKey == "") {
-		return nil, fmt.Errorf("%s and %s go together", OptionTLSClientCert, OptionTLSClientKey)
+		return nil, fmt.Errorf("%s and %s go together", host.spelling(OptionTLSClientCert), host.spelling(OptionTLSClientKey))
 	}
 	if o.clientCert != "" {
+		if !hasPEM(o.clientCert, "CERTIFICATE") {
+			return nil, fmt.Errorf("client certificate: %s holds no PEM certificate%s", host.spelling(OptionTLSClientCert), pemText)
+		}
+		if !hasPEM(o.clientKey, "PRIVATE KEY") {
+			return nil, fmt.Errorf("client certificate: %s holds no PEM private key%s", host.spelling(OptionTLSClientKey), pemText)
+		}
 		pair, err := tls.X509KeyPair([]byte(o.clientCert), []byte(o.clientKey))
 		if err != nil {
-			return nil, fmt.Errorf("client certificate: %w", err)
+			return nil, fmt.Errorf("client certificate: %s and %s cannot be used: %w",
+				host.spelling(OptionTLSClientCert), host.spelling(OptionTLSClientKey), err)
 		}
 		config.Certificates = []tls.Certificate{pair}
 	}
 	return config, nil
+}
+
+// pemText is what a PEM option takes, for an error about one that holds none.
+const pemText = " (it takes the PEM text, -----BEGIN ..., not a file's path)"
+
+// hasPEM reports whether text has a PEM block of a type ending in kind.
+func hasPEM(text, kind string) bool {
+	for block, rest := pem.Decode([]byte(text)); block != nil; block, rest = pem.Decode(rest) {
+		if strings.HasSuffix(block.Type, kind) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *databaseImpl) Close(ctx context.Context) error {

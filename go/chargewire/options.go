@@ -70,6 +70,17 @@ const (
 	// token_exchange grant.
 	OptionSubjectToken = "chargewire.auth.subject_token"
 
+	// OptionConnectTimeout is how long, in seconds (fractions allowed),
+	// connecting waits for the server (default 30; 0: no limit): the TCP
+	// connection, TLS and the first request (discovery), repeats included, and
+	// then each request that signs in or opens the session. Those wait at least
+	// 30 seconds, whatever the option says, because a server that is resuming
+	// may hold their answers for up to 25. It bounds neither statements, nor
+	// the wait for a resuming server (OptionResumeTimeout), nor the time a
+	// person has to sign in through the browser (OptionOAuthTimeoutSeconds). A
+	// deadline on the caller's context applies too, whichever comes first.
+	OptionConnectTimeout = "chargewire.connect.timeout_seconds"
+
 	// OptionRetryMaxAttempts bounds how often a request that is safe to
 	// repeat is sent, first try included (default 4; 1 turns retries off).
 	OptionRetryMaxAttempts = "chargewire.retry.max_attempts"

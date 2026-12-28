@@ -55,7 +55,7 @@ var knownOptions = map[string]bool{
 	OptionTLSClientKey: true, OptionTLSServerName: true, OptionAuthType: true,
 	OptionOAuthBrowser: true, OptionOAuthTimeoutSeconds: true, OptionAccessToken: true,
 	OptionAccessTokenExpiresAt: true, OptionSubjectToken: true, OptionRetryMaxAttempts: true,
-	OptionResumeTimeout: true, OptionSessionReconnect: true, OptionSessionCloseOnRelease: true,
+	OptionResumeTimeout: true, OptionConnectTimeout: true, OptionSessionReconnect: true, OptionSessionCloseOnRelease: true,
 	OptionSessionID: true, OptionSessionReplacements: true, OptionSessionTransaction: true,
 	OptionAsync: true, OptionRetainResult: true, OptionStatementTimeout: true,
 	OptionQueryTag: true, OptionIPCCompression: true, OptionResultPartitions: true,
@@ -177,7 +177,7 @@ func (h *Host) name() string {
 	return h.Name
 }
 
-// spelling is the name a deprecation warning suggests for current
+// spelling is the name a deprecation warning or an error gives current
 // (chargewire.X): the host's OptionPrefix+X, or current itself.
 func (h *Host) spelling(current string) string {
 	if h == nil {

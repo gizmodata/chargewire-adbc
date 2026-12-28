@@ -44,6 +44,10 @@ class DatabaseOptions(enum.Enum):
     #: ``server_resuming`` (a stopped server starting again), each time after its
     #: Retry-After: "600" (the default); "0" returns the error at once.
     RESUME_TIMEOUT = "chargewire.retry.resume_timeout_seconds"
+    #: How long, in seconds, connecting waits for the server to answer: "30" (the default);
+    #: "0" for no limit. It doesn't limit statements, the wait for a resuming server, or a
+    #: person's browser sign-in.
+    CONNECT_TIMEOUT = "chargewire.connect.timeout_seconds"
     #: Replace a session the server lost with a new one ("true", the default).
     SESSION_RECONNECT = "chargewire.session.reconnect"
 

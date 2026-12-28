@@ -24,6 +24,7 @@ With mutual TLS, the client certificate can be the credential itself::
 from __future__ import annotations
 
 import os
+import re
 import warnings
 import weakref
 from typing import Any, Optional, Union
@@ -162,16 +163,66 @@ class Connection(_BaseConnection):
 # the ADBC driver style guide reserves it for them.
 _READ_ONLY = "adbc.connection.readonly"
 
+# Base64 without PEM's BEGIN line, longer than file names get: a key or certificate, not a path.
+_BASE64 = re.compile(pattern=r"[A-Za-z0-9+/]{100,}={0,2}")
 
-def _pem(value: PemSource) -> str:
-    """PEM text given directly, or read from a file path."""
+# The connect() argument for each option the driver's connection errors name.
+_ARGUMENTS = {
+    "connect_timeout": DatabaseOptions.CONNECT_TIMEOUT,
+    "tls_root_certs": DatabaseOptions.TLS_ROOT_CERTS,
+    "tls_client_cert": DatabaseOptions.TLS_CLIENT_CERT,
+    "tls_client_key": DatabaseOptions.TLS_CLIENT_KEY,
+}
+
+
+def _pem(value: PemSource, name: str) -> str:
+    """PEM text given directly, or read from a file path; ``name`` is the connect() argument.
+
+    Text that is no PEM and looks like a key or certificate is refused without repeating it: it
+    may be a private key, and opening it as a path would put it into the error.
+    """
     if isinstance(value, bytes):
-        return value.decode(encoding="ascii")
-    text = os.fspath(value)
-    if "-----BEGIN" in text:
+        text = value.decode(encoding="ascii", errors="replace")
+        if "-----BEGIN" not in text or not text.isascii():
+            raise ValueError(f"{name} is not PEM text (-----BEGIN ...)")
         return text
-    with open(file=text, encoding="ascii") as f:
-        return f.read()
+    path = os.fspath(value)
+    if "-----BEGIN" in path:
+        return path
+    if isinstance(value, str) and ("\n" in path or _BASE64.fullmatch(path)):
+        raise ValueError(
+            f"{name} is neither PEM text (-----BEGIN ...) nor a file's path: PEM text needs its "
+            "BEGIN and END lines"
+        )
+    # Raised below, outside the except blocks, so no traceback shows the file's bytes.
+    problem: Exception
+    try:
+        with open(file=path, encoding="ascii") as f:
+            text = f.read()
+        if "-----BEGIN" in text:
+            return text
+        problem = ProgrammingError(
+            f"the {name} file holds no PEM text (-----BEGIN ...): {path!r}",
+            status_code=adbc_driver_manager.AdbcStatusCode.INVALID_ARGUMENT,
+        )
+    except UnicodeDecodeError:
+        problem = ValueError(f"the {name} file is not PEM text (-----BEGIN ...): {path!r}")
+    except OSError as error:
+        reason = f"can't read the {name} file: {error.strerror}"
+        problem = OSError(error.errno, reason, path)  # FileNotFoundError, PermissionError, ...
+    raise problem
+
+
+def _name_arguments(error: adbc_driver_manager.Error) -> None:
+    """Add to ``error`` the connect() arguments for the options its message names."""
+    message = str(error)
+    named = [
+        f"{argument}= for {option.value}"
+        for argument, option in _ARGUMENTS.items()
+        if option.value in message
+    ]
+    if named:
+        error.args = (f"{message} (connect(): {', '.join(named)})", *error.args[1:])
 
 
 def connect(
@@ -185,6 +236,7 @@ def connect(
     open_browser: Union[bool, str] = True,
     oauth_timeout_seconds: Optional[float] = None,
     resume_timeout: Optional[float] = None,
+    connect_timeout: Optional[float] = None,
     tls_skip_verify: bool = False,
     tls_root_certs: Optional[PemSource] = None,
     tls_client_cert: Optional[PemSource] = None,
@@ -224,6 +276,11 @@ def connect(
             again while the server answers that it is resuming (a stopped server
             starting again because this client connected); default 600, 0 returns
             the error at once.
+        connect_timeout: How long, in seconds, connecting waits for the server to answer
+            (default 30, 0: no limit): the TCP connection, TLS and the first request, then
+            each request that signs in or opens the session, which wait at least 30 seconds.
+            It doesn't limit statements, the wait for a server that is resuming
+            (``resume_timeout``), or a person's browser sign-in (``oauth_timeout_seconds``).
         tls_skip_verify: Do not verify the server's certificate (development
             only).
         tls_root_certs: CA certificates to trust, as PEM text or a file path.
@@ -283,16 +340,20 @@ def connect(
         _set_default(
             options=db_kwargs, key=DatabaseOptions.RESUME_TIMEOUT.value, value=str(resume_timeout)
         )
+    if connect_timeout is not None:
+        _set_default(
+            options=db_kwargs, key=DatabaseOptions.CONNECT_TIMEOUT.value, value=str(connect_timeout)
+        )
     if tls_skip_verify:
         _set_default(options=db_kwargs, key=DatabaseOptions.TLS_SKIP_VERIFY.value, value="true")
     pem_options = {
-        DatabaseOptions.TLS_ROOT_CERTS.value: tls_root_certs,
-        DatabaseOptions.TLS_CLIENT_CERT.value: tls_client_cert,
-        DatabaseOptions.TLS_CLIENT_KEY.value: tls_client_key,
+        "tls_root_certs": (DatabaseOptions.TLS_ROOT_CERTS.value, tls_root_certs),
+        "tls_client_cert": (DatabaseOptions.TLS_CLIENT_CERT.value, tls_client_cert),
+        "tls_client_key": (DatabaseOptions.TLS_CLIENT_KEY.value, tls_client_key),
     }
-    for key, value in pem_options.items():
+    for name, (key, value) in pem_options.items():
         if value is not None:
-            _set_default(options=db_kwargs, key=key, value=_pem(value=value))
+            _set_default(options=db_kwargs, key=key, value=_pem(value=value, name=name))
 
     conn_options = adbc_driver_manager.ConnectionOptions
     if catalog is not None:
@@ -314,7 +375,9 @@ def connect(
         db = adbc_driver_manager.AdbcDatabase(driver=_driver_path(), **db_kwargs)
         conn = adbc_driver_manager.AdbcConnection(database=db, **conn_kwargs)
         return Connection(db=db, conn=conn, autocommit=autocommit)
-    except Exception:
+    except Exception as error:
+        if isinstance(error, adbc_driver_manager.Error):
+            _name_arguments(error=error)
         if conn:
             conn.close()
         if db:

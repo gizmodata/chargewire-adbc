@@ -42,7 +42,8 @@ func ErrorCode(err error) string {
 
 // wrapError turns an error from the protocol layer into an adbc.Error with
 // the status the Chargewire code stands for. op says what was being done.
-// errors.As finds both the adbc.Error and the original error.
+// or is "" when err says it all. errors.As finds both the adbc.Error and the
+// original error.
 func wrapError(err error, op string) error {
 	if err == nil {
 		return nil
@@ -50,7 +51,10 @@ func wrapError(err error, op string) error {
 	if _, ok := errors.AsType[adbc.Error](err); ok {
 		return err
 	}
-	adbcErr := adbc.Error{Code: statusOf(err), Msg: fmt.Sprintf("[%s] %s: %v", driverName, op, err)}
+	if op != "" {
+		op += ": "
+	}
+	adbcErr := adbc.Error{Code: statusOf(err), Msg: fmt.Sprintf("[%s] %s%v", driverName, op, err)}
 	if p, ok := errors.AsType[*protocol.Problem](err); ok {
 		copy(adbcErr.SqlState[:], p.SQLState)
 		adbcErr.Details = append(adbcErr.Details, &adbc.TextErrorDetail{Name: ErrorDetailCode, Detail: p.Code})
