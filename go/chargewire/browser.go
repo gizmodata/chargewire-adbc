@@ -136,7 +136,7 @@ func (h *Host) BrowserSignIn(ctx context.Context, options map[string]string, ope
 			tls.serverName = value
 		}
 	}
-	transport, err := transportFor(base, tls, connectTimeout, h)
+	transport, err := transportFor(base, tls, connectTimeout, defaultMaxAttempts, h)
 	if err != nil {
 		return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[%s] %v", driverName, err)}
 	}
@@ -147,7 +147,7 @@ func (h *Host) BrowserSignIn(ctx context.Context, options map[string]string, ope
 		UserAgent: userAgent(), Fallback: fallbackFor(base)})
 	discovery, err := client.Discover(ctx)
 	if err != nil {
-		return nil, connectError(err, base)
+		return nil, connectError(err, client)
 	}
 	return runBrowserSignIn(ctx, client, discovery, open, timeout)
 }
@@ -161,7 +161,7 @@ func runBrowserSignIn(ctx context.Context, client *protocol.Client, discovery *p
 	if !discovery.Has(protocol.CapabilityOAuthBrowser) {
 		return nil, adbc.Error{Code: adbc.StatusUnauthenticated,
 			Msg: fmt.Sprintf("[%s] browser sign-in at %s: the server does not offer browser sign-in (capability %s); sign in another way",
-				driverName, serverName(client.BaseURL()), protocol.CapabilityOAuthBrowser)}
+				driverName, protocol.ServerName(client.BaseURL()), protocol.CapabilityOAuthBrowser)}
 	}
 	if timeout <= 0 {
 		timeout = DefaultBrowserSignInTimeout
@@ -175,7 +175,7 @@ func runBrowserSignIn(ctx context.Context, client *protocol.Client, discovery *p
 		switch {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			return adbc.Error{Code: adbc.StatusTimeout,
-				Msg: fmt.Sprintf("[%s] browser sign-in at %s: not completed within %s", driverName, serverName(client.BaseURL()), timeout)}
+				Msg: fmt.Sprintf("[%s] browser sign-in at %s: not completed within %s", driverName, protocol.ServerName(client.BaseURL()), timeout)}
 		case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
 			return adbc.Error{Code: adbc.StatusCancelled, Msg: fmt.Sprintf("[%s] browser sign-in: cancelled", driverName)}
 		case protocol.HasCode(err, protocol.CodeFlowNotFound):

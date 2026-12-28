@@ -3,9 +3,9 @@
 package chargewire
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
-	"slices"
 	"strings"
 )
 
@@ -23,7 +23,11 @@ const SchemeChargewire = "chargewire"
 // otherwise (§2.1).
 const defaultBasePath = "/chargewire"
 
-// parseURI turns a connection URI into the protocol's base URL.
+const credentialsInURI = "credentials do not belong in the uri; use the username and password options"
+
+// parseURI turns a connection URI into the protocol's base URL. Its errors
+// never repeat any of the URI, which may hold a password in a place where
+// none belongs.
 func parseURI(raw string) (*url.URL, error) {
 	if raw == "" {
 		return nil, fmt.Errorf("a uri is required, e.g. chargewire://host:port")
@@ -35,35 +39,43 @@ func parseURI(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("invalid uri: %s", URIParseProblem(err))
 	}
 	if u.User != nil {
-		return nil, fmt.Errorf("invalid uri %q: credentials do not belong in the uri; use the username and password options", u.Redacted())
+		return nil, errors.New("invalid uri: " + credentialsInURI)
 	}
 	query := u.Query()
 	switch strings.ToLower(currentScheme(u.Scheme)) {
 	case SchemeChargewire:
 		u.Scheme = "https"
 		if value := query.Get("tls"); value != "" {
-			tls, err := parseBool("uri parameter tls", value)
+			tls, err := parseBool("", value)
 			if err != nil {
-				return nil, err
+				return nil, errors.New("invalid uri: its tls parameter must be true or false")
 			}
 			if !tls {
 				u.Scheme = "http"
 			}
 		}
 		query.Del("tls")
+		if len(query) > 0 {
+			return nil, unknownParameters(query, "the only one it can have is tls, e.g. ?tls=false")
+		}
 	case "https", "http":
 		u.Scheme = strings.ToLower(u.Scheme)
 	default:
-		return nil, fmt.Errorf("invalid uri %q: the scheme must be chargewire://, https:// or http://", u.Redacted())
+		return nil, errors.New("invalid uri: the scheme must be chargewire://, https:// or http://")
 	}
 	if len(query) > 0 {
-		return nil, fmt.Errorf("invalid uri %q: unknown parameter(s) %s", u.Redacted(), strings.Join(sortedKeys(query), ", "))
+		return nil, unknownParameters(query, "an https:// or http:// one has none")
 	}
 	if u.Hostname() == "" {
-		return nil, fmt.Errorf("invalid uri %q: no host", u.Redacted())
+		return nil, errors.New("invalid uri: it names no host, e.g. chargewire://host:port")
 	}
 	u.RawQuery = ""
-	u.Fragment = ""
+	if strings.Contains(u.Fragment, "@") {
+		u.Fragment = "@" // never sent; kept for protocol.MayHoldCredentials
+	} else {
+		u.Fragment = ""
+	}
+	u.RawFragment = ""
 	u.Path = strings.TrimSuffix(u.Path, "/")
 	if u.Path == "" {
 		u.Path = defaultBasePath
@@ -73,13 +85,24 @@ func parseURI(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func sortedKeys(values url.Values) []string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
+// credentialParameters are parameters that other drivers' URIs carry
+// credentials in.
+var credentialParameters = []string{"access_token", "password", "pwd", "token", "uid", "user", "username"}
+
+// unknownParameters names the query's parameters only when they are ones
+// known from elsewhere: any other name may be the rest of a password with a ?
+// in it.
+func unknownParameters(query url.Values, allowed string) error {
+	var known []string
+	for _, name := range credentialParameters {
+		if query.Has(name) {
+			known = append(known, name)
+		}
 	}
-	slices.Sort(keys)
-	return keys
+	if len(known) > 0 {
+		return fmt.Errorf("invalid uri: unknown parameter(s) %s: %s", strings.Join(known, ", "), credentialsInURI)
+	}
+	return errors.New("invalid uri: it has an unknown parameter: " + allowed)
 }
 
 // URIParseProblem describes why url.Parse refused a uri without quoting any

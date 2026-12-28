@@ -448,9 +448,10 @@ Route by something both clients send, or connect both to the instance's own addr
   Uploads up to 16 MiB are kept in memory so they can be retried; larger ones stream
   (chunked) and are sent once.
 - **Connecting** waits up to `chargewire.connect.timeout_seconds` (30) for the TCP connection, TLS
-  and the first request (discovery) together, tries included, and then again for each request that
-  signs in or opens the session. Those wait at least 30 seconds even when the option is lower,
-  because a server that is resuming may hold their answers for up to 25. A server that accepted
+  and the first request (discovery) together, tries included. Then each attempt to sign in or open the
+  session has a limit of its own: the option's, or 120 seconds when that is longer, because the server
+  may be slow, or hold the answer while it resumes. Pauses between attempts (`Retry-After`) don't count. A
+  session whose opening was given up on is closed if its id still comes. A server that accepted
   the connection and didn't answer in time is `StatusTimeout`; one that couldn't be reached is
   `StatusIO`. The option never cuts short a statement, the wait for a resuming server, or a
   person at the browser sign-in page. A Go context's deadline applies as well, whichever ends first.

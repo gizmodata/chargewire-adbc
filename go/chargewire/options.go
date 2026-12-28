@@ -72,10 +72,11 @@ const (
 
 	// OptionConnectTimeout is how long, in seconds (fractions allowed),
 	// connecting waits for the server (default 30; 0: no limit): the TCP
-	// connection, TLS and the first request (discovery), repeats included, and
-	// then each request that signs in or opens the session. Those wait at least
-	// 30 seconds, whatever the option says, because a server that is resuming
-	// may hold their answers for up to 25. It bounds neither statements, nor
+	// connection, TLS and the first request (discovery), repeats included.
+	// Then each attempt of a request that signs in or opens the session gets
+	// its own limit, this one or 120 seconds, whichever is longer, because the
+	// server may be slow, or hold the answer while it resumes. Pauses between
+	// attempts don't count. It bounds neither statements, nor
 	// the wait for a resuming server (OptionResumeTimeout), nor the time a
 	// person has to sign in through the browser (OptionOAuthTimeoutSeconds). A
 	// deadline on the caller's context applies too, whichever comes first.

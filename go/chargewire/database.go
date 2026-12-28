@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -427,12 +428,12 @@ func (d *databaseImpl) connect(ctx context.Context) (*protocol.Client, *protocol
 	discovery, err := client.Discover(ctx)
 	if err != nil {
 		transport.CloseIdleConnections()
-		return nil, nil, false, connectError(err, base)
+		return nil, nil, false, connectError(err, client)
 	}
 	if d.credentials.ClientCertificate && !discovery.Has(protocol.CapabilityMTLSIdentity) {
 		transport.CloseIdleConnections()
 		return nil, nil, false, d.ErrorHelper.Unauthenticated("signing in to %s: the server does not offer client certificate sign-in (capability %s): it needs TLS with client CAs and must list the %s grant (it offers %v)",
-			serverName(base), protocol.CapabilityMTLSIdentity, protocol.GrantClientCertificate, discovery.Auth.GrantTypes)
+			protocol.ServerName(base), protocol.CapabilityMTLSIdentity, protocol.GrantClientCertificate, discovery.Auth.GrantTypes)
 	}
 	if d.browserSignIn {
 		signedIn, err := runBrowserSignIn(ctx, client, discovery, openBrowser(d.browserCommand), d.browserTimeout)
@@ -445,7 +446,7 @@ func (d *databaseImpl) connect(ctx context.Context) (*protocol.Client, *protocol
 		if grant := d.grantType(); grant != "" && !discovery.SupportsGrant(grant) {
 			transport.CloseIdleConnections()
 			return nil, nil, false, d.ErrorHelper.Unauthenticated("signing in to %s: the server does not accept the %s grant (it offers %v)",
-				serverName(base), grant, discovery.Auth.GrantTypes)
+				protocol.ServerName(base), grant, discovery.Auth.GrantTypes)
 		}
 		// A stopped server starts when someone signs in: sign in at the
 		// first request that does work instead (Open).
@@ -480,7 +481,11 @@ func parseSeconds(key, value, zero string) (time.Duration, error) {
 	if err != nil || seconds < 0 || math.IsInf(seconds, 0) || math.IsNaN(seconds) || seconds > maxTimeoutSeconds {
 		return 0, invalidOption(key, value, "a number of seconds, 0 or more (0: "+zero+")")
 	}
-	return time.Duration(seconds * float64(time.Second)), nil
+	timeout := time.Duration(seconds * float64(time.Second))
+	if seconds > 0 {
+		timeout = max(timeout, 1) // 0 would mean something else
+	}
+	return timeout, nil
 }
 
 // maxTimeoutSeconds keeps a timeout within a time.Duration (a year is far more
@@ -596,14 +601,14 @@ func (d *databaseImpl) checkCredentials(base *url.URL) error {
 			OptionAuthType, AuthTypeClientCertificate, d.host.spelling(OptionTLSClientCert), d.host.spelling(OptionTLSClientKey))
 	}
 	if base.Scheme != "https" {
-		return d.ErrorHelper.InvalidArgument("%s=%s needs TLS, but the uri %s is plain HTTP",
-			OptionAuthType, AuthTypeClientCertificate, base.Redacted())
+		return d.ErrorHelper.InvalidArgument("%s=%s needs TLS, but the uri is plain HTTP",
+			OptionAuthType, AuthTypeClientCertificate)
 	}
 	return nil
 }
 
 func (d *databaseImpl) newTransport(base *url.URL) (*http.Transport, error) {
-	transport, err := transportFor(base, d.tls, d.connectTimeout, d.host)
+	transport, err := transportFor(base, d.tls, d.connectTimeout, d.maxAttempts, d.host)
 	if err != nil {
 		return nil, d.ErrorHelper.InvalidArgument("%s", err)
 	}
@@ -611,21 +616,25 @@ func (d *databaseImpl) newTransport(base *url.URL) (*http.Transport, error) {
 }
 
 // transportFor is the HTTP transport for a server at base with these TLS
-// options and OptionConnectTimeout.
-func transportFor(base *url.URL, options tlsOptions, connectTimeout time.Duration, host *Host) (*http.Transport, error) {
+// options, OptionConnectTimeout and OptionRetryMaxAttempts.
+func transportFor(base *url.URL, options tlsOptions, connectTimeout time.Duration, maxAttempts int, host *Host) (*http.Transport, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
-	// Go's 10 seconds for the TLS handshake stand (a lost one is tried again
-	// within the connect timeout) unless the option asks for less, more than its
-	// default, or no limit.
-	if connectTimeout < transport.TLSHandshakeTimeout || connectTimeout > protocol.DefaultConnectTimeout {
-		transport.TLSHandshakeTimeout = connectTimeout
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialer := net.Dialer{Timeout: protocol.DialTimeout(ctx), KeepAlive: 30 * time.Second}
+		return dialer.DialContext(ctx, network, address)
+	}
+	transport.TLSHandshakeTimeout = protocol.TLSHandshakeTimeout(connectTimeout, maxAttempts)
+	transport.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, answer *http.Response) error {
+		if answer.StatusCode != http.StatusOK {
+			return &protocol.ProxyRefusal{Status: answer.StatusCode}
+		}
+		return nil
 	}
 	// A split result is read over one connection per partition (§6.10).
 	transport.MaxIdleConnsPerHost = maxResultPartitions
 	if base.Scheme == "http" {
 		if options != (tlsOptions{}) {
-			return nil, fmt.Errorf("TLS options were given, but the uri %s is plain HTTP", base.Redacted())
+			return nil, errors.New("TLS options were given, but the uri is plain HTTP")
 		}
 		return transport, nil
 	}

@@ -19,7 +19,7 @@ import adbc_driver_manager
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import NameOID
 
 from adbc_driver_chargewire import DatabaseOptions, dbapi
@@ -130,9 +130,10 @@ def test_connect_timeout_ends_the_wait_for_a_silent_server(listen):
     port = listen(silent)
     error = refusal(port=port, connect_timeout=0.5)
     assert error.status_code == adbc_driver_manager.AdbcStatusCode.TIMEOUT
-    assert f"Timed out waiting for the server's response from http://127.0.0.1:{port}." in str(
+    assert f"Timed out connecting to http://127.0.0.1:{port}: the server did not answer an" in str(
         error
     )
+    assert "If it uses TLS, remove ?tls=false from the URI" in str(error)
     assert "(connect(): connect_timeout= for chargewire.connect.timeout_seconds)" in str(error)
 
     error = refusal(port=port, query="", db_kwargs={"chargewire.connect.timeout_seconds": "0.5"})
@@ -146,9 +147,13 @@ def test_connect_timeout_is_checked():
     assert "chargewire.connect.timeout_seconds" in str(error)
 
 
-def test_nothing_listens():
+def closed_port() -> int:
     with socket.create_server(address=("127.0.0.1", 0)) as listener:
-        port = listener.getsockname()[1]
+        return listener.getsockname()[1]
+
+
+def test_nothing_listens():
+    port = closed_port()
     error = refusal(port=port)
     assert error.status_code == adbc_driver_manager.AdbcStatusCode.IO
     assert f"Cannot connect to http://127.0.0.1:{port}: nothing accepted the" in str(error)
@@ -203,23 +208,77 @@ def test_pem_file_that_holds_none(tmp_path):
     assert "not a certificate" not in str(raised.value)
 
 
-def test_key_text_is_not_repeated(certificate, tmp_path):
-    der = serialization.load_pem_private_key(
-        data=certificate[1].read_bytes(), password=None
-    ).private_bytes(
-        encoding=serialization.Encoding.DER,
+def test_key_text_is_not_repeated(certificate):
+    """A key pasted without its BEGIN line, however mangled, still fails as a file that
+    doesn't exist, without the text. The Ed25519 key is one short line."""
+    pem = ed25519.Ed25519PrivateKey.generate().private_bytes(
+        encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
         encryption_algorithm=serialization.NoEncryption(),
     )
+    for lines in (certificate[1].read_text().splitlines()[1:-1], pem.decode().splitlines()[1:-1]):
+        body = "".join(lines)
+        for text in (
+            body,
+            "\n".join(lines),
+            "\r\n".join(lines),
+            " ".join(lines),
+            "\\n".join(lines),
+            body + " ",
+            " " + body + "\n",
+            body.translate(str.maketrans("+/", "-_")).rstrip("="),
+            base64.b64decode(s=body).hex(),
+        ):
+            with pytest.raises(expected_exception=OSError, match="tls_client_key") as raised:
+                dbapi.connect(uri="chargewire://127.0.0.1", tls_client_key=text)
+            assert text.strip()[10:30] not in f"{raised.value} {raised.value!r}"
+            assert raised.value.filename is None
+            assert raised.value.__context__ is None  # a traceback would show it
+
+
+def test_bytes_and_files_that_hold_no_pem(tmp_path):
+    """The exceptions are those of earlier releases, without the bytes."""
     file = tmp_path / "key.der"
-    file.write_bytes(der)
-    text = base64.b64encode(s=der).decode()
-    body = "\n".join(certificate[1].read_text().splitlines()[1:-1])
-    for value in (text, body, text.encode(), der, file):
-        with pytest.raises(expected_exception=ValueError, match="tls_client_key") as raised:
+    file.write_bytes(b"\xff\xfesecret")
+    for value in (b"\xff\xfesecret", file):
+        with pytest.raises(expected_exception=UnicodeDecodeError, match="tls_client_key") as raised:
             dbapi.connect(uri="chargewire://127.0.0.1", tls_client_key=value)
-        assert text[:20] not in str(raised.value)
-        assert raised.value.__context__ is None  # a traceback would show it
+        assert "secret" not in f"{raised.value} {raised.value!r}"
+        assert raised.value.__context__ is None
+    with pytest.raises(expected_exception=dbapi.ProgrammingError, match="tls_client_key") as raised:
+        dbapi.connect(uri="chargewire://127.0.0.1", tls_client_key=b"secret")
+    assert raised.value.status_code == adbc_driver_manager.AdbcStatusCode.INVALID_ARGUMENT
+    assert "secret" not in str(raised.value)
+
+
+def test_an_existing_file_is_read_whatever_its_name(certificate, tmp_path, monkeypatch):
+    monkeypatch.chdir(path=tmp_path)
+    folder = pathlib.Path("a" * 60) / ("b" * 60)  # a relative path that could be Base64
+    folder.mkdir(parents=True)
+    path = folder / "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH"
+    path.write_bytes(certificate[0].read_bytes())
+    message = str(refusal(port=closed_port(), query="", tls_root_certs=path.as_posix()))
+    assert "nothing accepted the connection" in message
+
+
+def test_empty_pem_means_not_given(tmp_path):
+    empty = tmp_path / "empty"
+    empty.write_bytes(b"")
+    for value in (b"", empty):
+        error = refusal(port=closed_port(), query="", tls_client_cert=value, tls_client_key=value)
+        assert "nothing accepted the connection" in str(error)
+
+
+def test_uri_is_not_repeated():
+    for query, says in {
+        "?tsl=hunter2": "the only one it can have is tls",
+        "?hunter2=x": "the only one it can have is tls",
+        "?password=hunter2": "unknown parameter(s) password: credentials do not belong in the uri",
+        "?tls=hunter2": "its tls parameter must be true or false",
+    }.items():
+        message = str(refusal(port=1, query=query))
+        assert says in message
+        assert "hunter2" not in message
 
 
 def test_pem_option_that_holds_a_path():

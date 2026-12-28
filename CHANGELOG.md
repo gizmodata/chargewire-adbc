@@ -11,22 +11,28 @@ All notable changes to this project are documented here. The format follows
 - **Connecting no longer waits forever**: `chargewire.connect.timeout_seconds` (Python
   `connect(connect_timeout=...)`, `DatabaseOptions.CONNECT_TIMEOUT`), 30 seconds unless set, `0` for no
   limit. A server that accepted the connection and never answered used to hang `connect()` for
-  good (or 41 seconds at the TLS handshake). It covers the TCP connection, TLS and the first request,
-  then each request that signs in or opens the session (at least 30 seconds each, because a
-  server that is resuming may hold them); it never cuts short a statement, the wait for a
-  resuming server, or a person's browser sign-in. A server that took the request and didn't answer is
-  a timeout error (`StatusTimeout`).
+  good (or 41 seconds at the TLS handshake). It covers the TCP connection, TLS and the first request.
+  Then each attempt to sign in or open the session has a limit of its own, this one or 120 seconds,
+  whichever is longer (there was none before); pauses between attempts don't count. A session whose
+  opening was given up on is closed if its id still comes. The option never cuts short a statement, the
+  wait for a resuming server, or a person's browser sign-in. A server that took the request and didn't
+  answer is a timeout error (`StatusTimeout`).
 
 ### Changed
 
 - **Connection errors say what is wrong and which option fixes it**, and name the server: nothing
   listening, an unknown host name, TLS on one side only (it was `EOF`), another web server on the port
   (it was a JSON decoding error), and certificates that are untrusted, expired, not valid yet or for
-  another name. Go's own error follows in brackets. Statuses and exception types are as before.
+  another name. Go's own error follows in brackets. Also told apart: a refusal by an HTTP
+  proxy, a certificate with only a Common Name, a missing intermediate CA, a client certificate the
+  server refused, and a failure on this computer (too many open files, no route). Statuses and
+  exception types are as before.
 - **A refused sign-in says when no password (or user name) was given.**
-- **Python: a problem with a certificate or key argument names the argument**, and text that isn't PEM is
-  refused without repeating it: a private key without its `BEGIN` line was taken for a file's path
-  and shown in the error.
+- **Python: a problem with a certificate or key argument names the argument.** Its text is repeated only
+  when a file of that name exists or it ends like a certificate or key file's name (`.pem`, `.crt`,
+  `.key`, ...). A private key without its `BEGIN` line was taken for a file's path and shown in the error.
+- **An error about the `uri` no longer repeats it**, because a password may be anywhere in it: it says what
+  is wrong, and names only parameters it knows.
 - **For drivers built on this one**: errors name options as `Host` spells them (`acme.tls.root_certs`), and
   `Host.BrowserSignIn` takes `OptionConnectTimeout`.
 

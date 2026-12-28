@@ -167,12 +167,16 @@ func TestConnectTimeoutEndsAWaitForTheServer(t *testing.T) {
 		says   string
 	}{
 		{"chargewire://" + addr, adbc.StatusIO, "Timed out connecting to https://" + addr + ": it accepted the connection and did not answer the TLS handshake."},
-		{"chargewire://" + addr + "?tls=false", adbc.StatusTimeout, "Timed out waiting for the server's response from http://" + addr + "."},
+		{"chargewire://" + addr + "?tls=false", adbc.StatusTimeout, "Timed out connecting to http://" + addr + ": the server did not answer an unencrypted " +
+			"request. If it uses TLS, remove ?tls=false from the URI; otherwise check the host and port."},
 		{"chargewire://" + half + "?tls=false", adbc.StatusTimeout, "Timed out waiting for the server's response from http://" + half + "."},
 	} {
 		start := time.Now()
 		message := failToConnect(t, tc.status, map[string]string{adbc.OptionKeyURI: tc.uri, OptionConnectTimeout: "0.5"})
-		assertSays(t, message, tc.says, "("+OptionConnectTimeout+" sets how long the driver waits)")
+		assertSays(t, message, tc.says, OptionConnectTimeout+" sets how long the driver waits.")
+		if strings.Contains(tc.uri, half) { // part of an answer came: it does talk without TLS
+			assertNotSays(t, message, "unencrypted")
+		}
 		if waited := time.Since(start); waited < 400*time.Millisecond {
 			t.Errorf("%s: gave up after %s", tc.uri, waited)
 		}
@@ -181,22 +185,24 @@ func TestConnectTimeoutEndsAWaitForTheServer(t *testing.T) {
 
 // The wait also ends when the sign-in, or opening the session, gets no answer.
 func TestConnectTimeoutCoversSignInAndSession(t *testing.T) {
-	saved := protocol.HeldAnswer
-	protocol.HeldAnswer = 0
-	t.Cleanup(func() { protocol.HeldAnswer = saved })
+	saved := protocol.SignInLimit
+	protocol.SignInLimit = 0
+	t.Cleanup(func() { protocol.SignInLimit = saved })
 	for _, path := range []string{"/chargewire/v1/auth/token", "/chargewire/v1/sessions"} {
 		f := newFakeChargewire(t)
 		next := f.server.Config.Handler
+		over := make(chan struct{}) // the driver waits on for a session's id
 		addr := answering(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == path {
 				_, _ = io.Copy(io.Discard, r.Body)
-				<-r.Context().Done()
+				<-over
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 		message := failToConnect(t, adbc.StatusTimeout, map[string]string{adbc.OptionKeyURI: "http://" + addr, OptionConnectTimeout: "1"})
-		assertSays(t, message, "Timed out waiting for the server's response from http://"+addr+".")
+		assertSays(t, message, "Timed out waiting for the server's response from http://"+addr+". "+OptionConnectTimeout+" sets how long the driver waits")
+		close(over)
 	}
 }
 
@@ -252,9 +258,9 @@ func TestConnectTimeoutOption(t *testing.T) {
 // long: a statement, a server that is resuming, a person at the sign-in page.
 // (A held sign-in: TestFakeHeldSignInSucceeds.)
 func TestConnectTimeoutLeavesLongWaitsAlone(t *testing.T) {
-	saved := protocol.HeldAnswer
-	protocol.HeldAnswer = 0
-	t.Cleanup(func() { protocol.HeldAnswer = saved })
+	saved := protocol.SignInLimit
+	protocol.SignInLimit = 0
+	t.Cleanup(func() { protocol.SignInLimit = saved })
 	const timeout, longer = "1.5", 4 * time.Second
 
 	t.Run("statement", func(t *testing.T) {
@@ -314,30 +320,23 @@ func TestBrowserSignInConnectErrors(t *testing.T) {
 	if adbcStatus(err) != adbc.StatusTimeout {
 		t.Fatalf("error %v", err)
 	}
-	assertSays(t, err.Error(), "Timed out waiting for the server's response from http://"+addr+".")
+	assertSays(t, err.Error(), "Timed out connecting to http://"+addr+": the server did not answer an unencrypted request.")
 }
 
-// An unencrypted request to a TLS server: a hang-up, a TLS alert (OpenSSL,
-// BoringSSL), and an HTTP answer that says so (Go, nginx).
+// An unencrypted request to a TLS server: a hang-up, and an HTTP answer that
+// says so (Go, nginx). An alert (OpenSSL, BoringSSL): TestConnectPlainToTLSAlert.
 func TestConnectPlainToTLSServer(t *testing.T) {
-	for name, addr := range map[string]string{
-		"hang-up": afterFirstRead(t, ""),
-		"alert":   afterFirstRead(t, "\x15\x03\x01\x00\x02\x02\x46"),
-	} {
-		message := failToConnect(t, adbc.StatusIO, map[string]string{adbc.OptionKeyURI: "chargewire://" + addr + "?tls=false"})
-		assertSays(t, message, "Connection to http://"+addr+" failed: the server did not answer an unencrypted request. If it uses "+
-			"TLS, remove ?tls=false from the URI; otherwise check the host and port.")
-		message = failToConnect(t, adbc.StatusIO, map[string]string{adbc.OptionKeyURI: "http://" + addr})
-		assertSays(t, message, "If it uses TLS, use an https:// URI instead of http://;")
-		if t.Failed() {
-			t.Fatal(name)
-		}
-	}
+	addr := afterFirstRead(t, "")
+	message := failToConnect(t, adbc.StatusIO, map[string]string{adbc.OptionKeyURI: "chargewire://" + addr + "?tls=false"})
+	assertSays(t, message, "Connection to http://"+addr+" failed: the server did not answer an unencrypted request. If it uses "+
+		"TLS, remove ?tls=false from the URI; otherwise check the host and port.")
+	message = failToConnect(t, adbc.StatusIO, map[string]string{adbc.OptionKeyURI: "http://" + addr})
+	assertSays(t, message, "If it uses TLS, use an https:// URI instead of http://;")
 
 	tlsServer := httptest.NewTLSServer(http.NotFoundHandler())
 	t.Cleanup(tlsServer.Close)
-	addr := tlsServer.Listener.Addr().String()
-	message := failToConnect(t, adbc.StatusInvalidArgument, map[string]string{adbc.OptionKeyURI: "chargewire://" + addr + "?tls=false"})
+	addr = tlsServer.Listener.Addr().String()
+	message = failToConnect(t, adbc.StatusInvalidArgument, map[string]string{adbc.OptionKeyURI: "chargewire://" + addr + "?tls=false"})
 	assertSays(t, message, "Connection to http://"+addr+" failed: the server uses TLS, and the connection is unencrypted. To use TLS, "+
 		"remove ?tls=false from the URI", "client_http_error")
 }
@@ -416,7 +415,7 @@ func TestConnectCertificateProblems(t *testing.T) {
 		options map[string]string
 		says    string
 	}{
-		"untrusted": {good, nil, "is not trusted. If the server uses a private CA or a self-signed certificate, set " +
+		"untrusted": {good, nil, "is not trusted. If the server uses a private CA or a self-signed certificate that you trust, set " +
 			"chargewire.tls.root_certs to the CA certificate that signed it"},
 		"another CA": {good, map[string]string{OptionTLSRootCerts: otherPEM},
 			"is not trusted: chargewire.tls.root_certs does not have the CA certificate that signed it"},
@@ -540,7 +539,7 @@ func TestConnectThroughAProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, err := transportFor(base, tlsOptions{}, time.Second, nil)
+	transport, err := transportFor(base, tlsOptions{}, time.Second, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,7 +552,7 @@ func TestConnectThroughAProxy(t *testing.T) {
 	if err == nil {
 		t.Fatal("discovered")
 	}
-	message := connectError(err, base).Error()
+	message := connectError(err, client).Error()
 	assertSays(t, message, "Cannot connect to https://db.example:31337: the environment sets the proxy "+addr+" for it")
 	assertNotSays(t, message, connectTestPassword)
 }

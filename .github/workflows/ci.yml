@@ -237,6 +237,26 @@ jobs:
         if: runner.os == 'Linux'
         run: scripts/check_glibc.sh go/build/libadbc_driver_chargewire.so
 
+      # What a failed connection says depends on the system's socket errors and certificate
+      # checks, and Windows has its own of both. (Linux and macOS: the unit tests above.)
+      - name: Connection errors on Windows, Go
+        if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/connect_error_tests.sh
+
+      - uses: actions/setup-python@v7
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.14"
+
+      - name: Connection errors on Windows, Python (against the built library)
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: python
+        run: |
+          pip install -e ".[test]"
+          python -m pytest tests/test_connect_errors_unit.py
+
   live:
     name: live-server suites (Go and Python, against hardcharger-server)
     needs: changes

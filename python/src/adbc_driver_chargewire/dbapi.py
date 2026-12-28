@@ -163,8 +163,6 @@ class Connection(_BaseConnection):
 # the ADBC driver style guide reserves it for them.
 _READ_ONLY = "adbc.connection.readonly"
 
-# Base64 without PEM's BEGIN line, longer than file names get: a key or certificate, not a path.
-_BASE64 = re.compile(pattern=r"[A-Za-z0-9+/]{100,}={0,2}")
 
 # The connect() argument for each option the driver's connection errors name.
 _ARGUMENTS = {
@@ -175,41 +173,67 @@ _ARGUMENTS = {
 }
 
 
+# How the names of PEM and key files end: text that ends so is a path, and safe to repeat.
+_PEM_FILE = re.compile(pattern=r"[^\n\r]*\.(cer|cert|crt|der|key|p8|pem|txt)", flags=re.IGNORECASE)
+
+
+class _NotAscii(UnicodeDecodeError):
+    """A UnicodeDecodeError without the bytes, which may be a private key's."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("ascii", b"", 0, 0, message)
+
+    def __str__(self) -> str:
+        return self.reason
+
+
 def _pem(value: PemSource, name: str) -> str:
     """PEM text given directly, or read from a file path; ``name`` is the connect() argument.
 
-    Text that is no PEM and looks like a key or certificate is refused without repeating it: it
-    may be a private key, and opening it as a path would put it into the error.
+    An existing file is read whatever its name. Text that is neither PEM nor clearly a path is
+    not repeated in the error: it may be a private key. Empty means not given.
     """
-    if isinstance(value, bytes):
-        text = value.decode(encoding="ascii", errors="replace")
-        if "-----BEGIN" not in text or not text.isascii():
-            raise ValueError(f"{name} is not PEM text (-----BEGIN ...)")
-        return text
-    path = os.fspath(value)
-    if "-----BEGIN" in path:
-        return path
-    if isinstance(value, str) and ("\n" in path or _BASE64.fullmatch(path)):
-        raise ValueError(
-            f"{name} is neither PEM text (-----BEGIN ...) nor a file's path: PEM text needs its "
-            "BEGIN and END lines"
-        )
-    # Raised below, outside the except blocks, so no traceback shows the file's bytes.
+    # Raised at the end, outside the except blocks, so no traceback shows the text or bytes.
     problem: Exception
-    try:
-        with open(file=path, encoding="ascii") as f:
-            text = f.read()
-        if "-----BEGIN" in text:
-            return text
+    if isinstance(value, bytes):
+        text, source = value.decode(encoding="ascii", errors="replace"), name
+        ascii_only = text.isascii()
+    else:
+        path = os.fspath(value)
+        if "-----BEGIN" in path:
+            return path
+        shown = os.path.exists(path) or _PEM_FILE.fullmatch(path)
+        source = f"the {name} file {path!r}" if shown else f"the {name} file"
+        text, ascii_only = "", True
+        failed: Optional[Exception] = None
+        try:
+            with open(file=path, encoding="ascii") as f:
+                text = f.read()
+        except UnicodeDecodeError:
+            ascii_only = False
+        except OSError as error:
+            reason = f"can't read the {name} file: {error.strerror}"
+            if shown:
+                failed = OSError(error.errno, reason, path)  # FileNotFoundError, ...
+            else:
+                reason += (
+                    " (neither the path of a file nor PEM text, which has its -----BEGIN ... "
+                    "and -----END ... lines)"
+                )
+                failed = OSError(error.errno, reason)
+        except ValueError:  # a NUL in it, or a character no path can have
+            failed = ValueError(f"{name} is neither PEM text (-----BEGIN ...) nor a file's path")
+        if failed is not None:
+            raise failed
+    if not ascii_only:
+        problem = _NotAscii(message=f"{source} is not PEM text (-----BEGIN ...)")
+    elif text and "-----BEGIN" not in text:
         problem = ProgrammingError(
-            f"the {name} file holds no PEM text (-----BEGIN ...): {path!r}",
+            f"{source} holds no PEM text (-----BEGIN ...)",
             status_code=adbc_driver_manager.AdbcStatusCode.INVALID_ARGUMENT,
         )
-    except UnicodeDecodeError:
-        problem = ValueError(f"the {name} file is not PEM text (-----BEGIN ...): {path!r}")
-    except OSError as error:
-        reason = f"can't read the {name} file: {error.strerror}"
-        problem = OSError(error.errno, reason, path)  # FileNotFoundError, PermissionError, ...
+    else:
+        return text
     raise problem
 
 
@@ -277,8 +301,9 @@ def connect(
             starting again because this client connected); default 600, 0 returns
             the error at once.
         connect_timeout: How long, in seconds, connecting waits for the server to answer
-            (default 30, 0: no limit): the TCP connection, TLS and the first request, then
-            each request that signs in or opens the session, which wait at least 30 seconds.
+            (default 30, 0: no limit): the TCP connection, TLS and the first request.
+            Then each attempt to sign in or open the session gets this long or 120 seconds,
+            whichever is longer.
             It doesn't limit statements, the wait for a server that is resuming
             (``resume_timeout``), or a person's browser sign-in (``oauth_timeout_seconds``).
         tls_skip_verify: Do not verify the server's certificate (development
