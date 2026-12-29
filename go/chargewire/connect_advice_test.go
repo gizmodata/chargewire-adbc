@@ -108,37 +108,6 @@ func TestTheLimitIsNamedAfterAnEarlierFailure(t *testing.T) {
 	}
 }
 
-// A session whose creation was given up on is created once, and closed when
-// its id comes after all.
-func TestSessionThatComesTooLateIsClosed(t *testing.T) {
-	shortSignInLimit(t)
-	var creations atomic.Int32
-	givenUp, closed := make(chan struct{}), make(chan struct{}, 1)
-	uri := around(t, func(w http.ResponseWriter, r *http.Request) bool {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/chargewire/v1/sessions":
-			creations.Add(1)
-			_, _ = io.Copy(io.Discard, r.Body)
-			<-givenUp
-		case r.Method == http.MethodDelete && r.URL.Path == "/chargewire/v1/sessions/s1":
-			closed <- struct{}{}
-		}
-		return false
-	})
-	message := failToConnect(t, adbc.StatusTimeout, map[string]string{adbc.OptionKeyURI: uri, OptionConnectTimeout: "1",
-		OptionRetryMaxAttempts: "4"})
-	assertSays(t, message, "Timed out waiting for the server's response from "+uri, OptionConnectTimeout+" sets how long")
-	close(givenUp)
-	select {
-	case <-closed:
-	case <-time.After(slowRunner):
-		t.Fatal("the session stayed open")
-	}
-	if got := creations.Load(); got != 1 {
-		t.Errorf("%d sessions were created", got)
-	}
-}
-
 // The smallest timeout is still one, and one attempt may use all of a long one.
 func TestConnectTimeoutAtItsEnds(t *testing.T) {
 	message := failToConnect(t, adbc.StatusTimeout, map[string]string{adbc.OptionKeyURI: "chargewire://" + silent(t), OptionConnectTimeout: "1e-10"})
@@ -402,4 +371,116 @@ func TestAccessTokenWithALineBreak(t *testing.T) {
 	message := failToConnect(t, adbc.StatusIO, map[string]string{adbc.OptionKeyURI: newFakeChargewire(t).server.URL,
 		adbc.OptionKeyUsername: "", adbc.OptionKeyPassword: "", OptionAccessToken: connectTestPassword + "\n"})
 	assertSays(t, message, "the access token ("+OptionAccessToken+") has a character that can't be sent, such as a line break")
+}
+
+// An @ in the uri's path hides the server's name only until a session is open.
+func TestServerIsNamedOnceASessionIsOpen(t *testing.T) {
+	next := newFakeChargewire(t).server.Config.Handler
+	var refuse, broken atomic.Bool
+	addr := answering(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case broken.Load():
+			panic(http.ErrAbortHandler)
+		case refuse.Load() && strings.HasSuffix(r.URL.Path, "/token"):
+			fakeDetailedProblem(w, http.StatusUnauthorized, protocol.CodeInvalidCredentials, "no")
+			return
+		}
+		r.URL.Path = "/chargewire" + strings.TrimPrefix(r.URL.Path, "/team@x")
+		next.ServeHTTP(w, r)
+	})
+	uri := map[string]string{adbc.OptionKeyURI: "http://" + addr + "/team@x"}
+	refuse.Store(true)
+	message := failToConnect(t, adbc.StatusUnauthenticated, uri)
+	assertSays(t, message, "signing in to the server: no")
+	assertNotSays(t, message, addr, "team@x")
+	refuse.Store(false)
+	uri[adbc.OptionKeyUsername], uri[adbc.OptionKeyPassword], uri[OptionRetryMaxAttempts] = "u", "p", "1"
+	_, cnxn, err := openWith(t, uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken.Store(true)
+	if err = createTable(context.Background(), cnxn); err == nil {
+		t.Fatal("the statement ran")
+	}
+	assertSays(t, err.Error(), "Connection to http://"+addr+" failed: the connection broke before the server's answer.")
+	assertNotSays(t, err.Error(), "credentials", "team@x")
+}
+
+// Closing the database ends the wait for a session that opening gave up on,
+// after closing the session when its id has come; without that, the wait ends
+// by itself. The session is created once.
+func TestCloseEndsTheWaitForALateSession(t *testing.T) {
+	shortSignInLimit(t)
+	saved := protocol.LateSessionWait
+	t.Cleanup(func() { protocol.LateSessionWait = saved })
+	// giveUp opens a session that isn't answered until answer is closed.
+	var creations atomic.Int32
+	giveUp := func(t *testing.T) (db adbc.DatabaseWithContext, answer, left, deleting chan struct{}, deleted *atomic.Bool) {
+		answer, left, deleting, deleted = make(chan struct{}), make(chan struct{}), make(chan struct{}), &atomic.Bool{}
+		uri := around(t, func(w http.ResponseWriter, r *http.Request) bool {
+			switch {
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sessions"):
+				creations.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-answer:
+				case <-r.Context().Done():
+					close(left)
+				}
+			case r.Method == http.MethodDelete:
+				close(deleting)
+				time.Sleep(500 * time.Millisecond)
+				deleted.Store(r.Context().Err() == nil)
+			}
+			return false
+		})
+		db, err := NewDriver(nil).NewDatabaseWithContext(context.Background(), map[string]string{adbc.OptionKeyURI: uri,
+			adbc.OptionKeyUsername: "u", adbc.OptionKeyPassword: "p", OptionConnectTimeout: "1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Open(context.Background()); adbcStatus(err) != adbc.StatusTimeout {
+			t.Fatalf("error %v", err)
+		}
+		assertSays(t, err.Error(), "Timed out waiting for the server's response from "+uri+".", OptionConnectTimeout+" sets how long")
+		return db, answer, left, deleting, deleted
+	}
+	within := func(t *testing.T, what string, done <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(slowRunner):
+			t.Fatal(what)
+		}
+	}
+	t.Run("silent server", func(t *testing.T) {
+		protocol.LateSessionWait = time.Hour
+		db, answer, left, _, _ := giveUp(t)
+		defer close(answer)
+		closed := make(chan struct{})
+		go func() { _ = db.Close(context.Background()); close(closed) }()
+		within(t, "Close hung", closed)
+		within(t, "the request goes on after Close", left)
+	})
+	t.Run("known session", func(t *testing.T) {
+		protocol.LateSessionWait = time.Hour
+		db, answer, _, deleting, deleted := giveUp(t)
+		close(answer)
+		within(t, "the session stayed open", deleting)
+		_ = db.Close(context.Background())
+		if !deleted.Load() {
+			t.Error("Close cut the session's end short")
+		}
+		if got := creations.Load(); got != 2 { // this one, and the subtest's before
+			t.Errorf("%d sessions were created", got)
+		}
+	})
+	t.Run("never closed", func(t *testing.T) {
+		protocol.LateSessionWait = 0
+		db, answer, left, _, _ := giveUp(t)
+		defer close(answer)
+		within(t, "the request goes on", left)
+		_ = db.Close(context.Background())
+	})
 }

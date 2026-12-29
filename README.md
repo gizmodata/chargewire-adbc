@@ -451,7 +451,8 @@ Route by something both clients send, or connect both to the instance's own addr
   and the first request (discovery) together, tries included. Then each attempt to sign in or open the
   session has a limit of its own: the option's, or 120 seconds when that is longer, because the server
   may be slow, or hold the answer while it resumes. Pauses between attempts (`Retry-After`) don't count. A
-  session whose opening was given up on is closed if its id still comes. A server that accepted
+  session whose opening was given up on is closed if its id still comes within that
+  limit again, and before the database is closed. A server that accepted
   the connection and didn't answer in time is `StatusTimeout`; one that couldn't be reached is
   `StatusIO`. The option never cuts short a statement, the wait for a resuming server, or a
   person at the browser sign-in page. A Go context's deadline applies as well, whichever ends first.

@@ -112,6 +112,9 @@ type Client struct {
 	explain        func(*Failure) string
 	// answered: the server at base has answered discovery.
 	answered atomic.Bool
+	// opened: a session has been opened on it, or attached to.
+	opened atomic.Bool
+	late   lateSessions
 	// now and sleep are the clock the resume waits use (tests replace them).
 	now   func() time.Time
 	sleep func(ctx context.Context, d time.Duration) error

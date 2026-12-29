@@ -696,9 +696,13 @@ func hasPEM(text, kind string) bool {
 
 func (d *databaseImpl) Close(ctx context.Context) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.transport != nil {
-		d.transport.CloseIdleConnections()
+	client, transport := d.client, d.transport
+	d.mu.Unlock()
+	if client != nil {
+		client.Close(ctx)
+	}
+	if transport != nil {
+		transport.CloseIdleConnections()
 	}
 	return nil
 }

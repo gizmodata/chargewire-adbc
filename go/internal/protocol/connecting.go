@@ -25,9 +25,10 @@ const DefaultConnectTimeout = 30 * time.Second
 // answers while it resumes, or be slow under load. Tests shorten it.
 var SignInLimit = 120 * time.Second
 
-// lateSession is how long after giving up on a session's creation the client
-// still waits for its id, to close it.
-const lateSession = 10 * time.Minute
+// LateSessionWait is how long after giving up on a session's creation the
+// client still waits for its id, to close it, unless Client.Close ends the
+// wait; 0: as long as it waited before giving up. Tests set it.
+var LateSessionWait time.Duration
 
 // releasedDialTimeout is how long making a TCP connection may take where no
 // connect timeout applies (http.DefaultTransport's).
@@ -44,6 +45,9 @@ type Failure struct {
 	// another server of the deployment named it), so the address and the
 	// connection's settings are known to be right.
 	Answered bool
+	// Opened: a session has been opened on this server, so its URL was read as
+	// it was meant.
+	Opened bool
 	// Stage is how far the request got.
 	Stage Stage
 	// Page is an answer that isn't a Chargewire server's: an error status
@@ -315,7 +319,7 @@ func (c *Client) server(req *Request) (*url.URL, bool) {
 // failure describes err, on req, for Config.Explain.
 func (c *Client) failure(req *Request, err error) *Failure {
 	server, answered := c.server(req)
-	f := &Failure{Err: err, Server: server, Answered: answered, Stage: req.watch.stage(server)}
+	f := &Failure{Err: err, Server: server, Answered: answered, Opened: c.opened.Load(), Stage: req.watch.stage(server)}
 	if w := req.watch; w != nil {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -385,14 +389,72 @@ func (c *Client) createSession(ctx context.Context, req *Request, closeSession f
 		return nil, ctx.Err()
 	case <-watch.passed:
 	}
-	go func() {
-		giveUp := time.AfterFunc(lateSession, func() { watch.cancel(nil) })
+	c.late.follow(func(closed <-chan struct{}) {
+		wait := LateSessionWait
+		if wait <= 0 {
+			wait = watch.limit
+		}
+		giveUp := time.NewTimer(wait)
 		defer giveUp.Stop()
-		if a := <-answers; a.err == nil && a.doc.SessionID != "" {
+		var a answer
+		select {
+		case a = <-answers:
+		case <-closed:
+			watch.cancel(nil)
+			a = <-answers // it may have come at the last moment
+		case <-giveUp.C:
+			watch.cancel(nil)
+			a = <-answers
+		}
+		if a.err == nil && a.doc.SessionID != "" {
 			closeSession(a.doc.SessionID)
 		}
-	}()
+	})
 	return nil, c.timedOut(&watched, nil)
+}
+
+// lateSessions are the waits for the ids of sessions given up on.
+type lateSessions struct {
+	mu      sync.Mutex
+	running sync.WaitGroup
+	closed  chan struct{} // made by the first wait or by close
+	ended   bool
+}
+
+func (l *lateSessions) channel() chan struct{} {
+	if l.closed == nil {
+		l.closed = make(chan struct{})
+	}
+	return l.closed
+}
+
+func (l *lateSessions) follow(wait func(closed <-chan struct{})) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	closed := l.channel()
+	l.running.Go(func() { wait(closed) })
+}
+
+// Close ends the waits for sessions that opening gave up on. One whose id is
+// known by now is closed on the server first, for which Close waits (a few
+// seconds at most, or until ctx is done).
+func (c *Client) Close(ctx context.Context) {
+	c.late.mu.Lock()
+	closed := c.late.channel()
+	if !c.late.ended {
+		c.late.ended = true
+		close(closed)
+	}
+	c.late.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		c.late.running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // ServerName is a server as messages name it: scheme, host and port. With an
@@ -402,6 +464,20 @@ func ServerName(base *url.URL) string {
 	if MayHoldCredentials(base) {
 		return "the server"
 	}
+	return OpenedServerName(base)
+}
+
+// ServerName is the client's server as messages name it.
+func (c *Client) ServerName() string {
+	if c.opened.Load() {
+		return OpenedServerName(c.base)
+	}
+	return ServerName(c.base)
+}
+
+// OpenedServerName is ServerName for a server that a session was opened on:
+// its host and port are what they look like.
+func OpenedServerName(base *url.URL) string {
 	port := base.Port()
 	if port == "" {
 		port = map[string]string{"http": "80", "https": "443"}[base.Scheme]

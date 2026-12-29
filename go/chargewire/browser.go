@@ -161,7 +161,7 @@ func runBrowserSignIn(ctx context.Context, client *protocol.Client, discovery *p
 	if !discovery.Has(protocol.CapabilityOAuthBrowser) {
 		return nil, adbc.Error{Code: adbc.StatusUnauthenticated,
 			Msg: fmt.Sprintf("[%s] browser sign-in at %s: the server does not offer browser sign-in (capability %s); sign in another way",
-				driverName, protocol.ServerName(client.BaseURL()), protocol.CapabilityOAuthBrowser)}
+				driverName, client.ServerName(), protocol.CapabilityOAuthBrowser)}
 	}
 	if timeout <= 0 {
 		timeout = DefaultBrowserSignInTimeout
@@ -175,7 +175,7 @@ func runBrowserSignIn(ctx context.Context, client *protocol.Client, discovery *p
 		switch {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			return adbc.Error{Code: adbc.StatusTimeout,
-				Msg: fmt.Sprintf("[%s] browser sign-in at %s: not completed within %s", driverName, protocol.ServerName(client.BaseURL()), timeout)}
+				Msg: fmt.Sprintf("[%s] browser sign-in at %s: not completed within %s", driverName, client.ServerName(), timeout)}
 		case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
 			return adbc.Error{Code: adbc.StatusCancelled, Msg: fmt.Sprintf("[%s] browser sign-in: cancelled", driverName)}
 		case protocol.HasCode(err, protocol.CodeFlowNotFound):

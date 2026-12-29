@@ -30,6 +30,7 @@ class _ResumingServer(http.server.ThreadingHTTPServer):
         super().__init__(server_address=("127.0.0.1", 0), RequestHandlerClass=_Handler)
         self.resuming = resuming
         self.sign_ins = 0
+        self.retry_after = 1
         self.lock = threading.Lock()
 
     @property
@@ -84,7 +85,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         "code": "server_resuming",
                         "detail": RESUMING_DETAIL,
                     },
-                    headers={"Retry-After": "1", "Content-Type": "application/problem+json"},
+                    headers={
+                        "Retry-After": str(self.server.retry_after),
+                        "Content-Type": "application/problem+json",
+                    },
                 )
                 return
             self._json(
@@ -161,9 +165,12 @@ def test_resume_timeout_zero_reaches_the_driver(always_resuming, kwargs):
 
 
 def test_resume_deadline_surfaces_the_servers_error(always_resuming):
+    # The second sign-in fits in the deadline with almost 3 s to spare for a slow machine, and a
+    # third, 6 s after the first at the earliest, never does.
+    always_resuming.retry_after = 3
     with pytest.raises(adbc_driver_manager.OperationalError) as caught:
-        dbapi.connect(uri=always_resuming.uri, username="u", password="p", resume_timeout=1.5)
+        dbapi.connect(uri=always_resuming.uri, username="u", password="p", resume_timeout=5.9)
     assert _chargewire_code(error=caught.value) == "server_resuming"
     assert RESUMING_DETAIL in str(caught.value)
-    assert "still resuming after 1.5s" in str(caught.value)
+    assert "still resuming after 5.9s" in str(caught.value)
     assert always_resuming.sign_ins == 2

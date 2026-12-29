@@ -14,7 +14,8 @@ All notable changes to this project are documented here. The format follows
   good (or 41 seconds at the TLS handshake). It covers the TCP connection, TLS and the first request.
   Then each attempt to sign in or open the session has a limit of its own, this one or 120 seconds,
   whichever is longer (there was none before); pauses between attempts don't count. A session whose
-  opening was given up on is closed if its id still comes. The option never cuts short a statement, the
+  opening was given up on is closed if its id still comes within that limit again, and before the
+  database is closed. The option never cuts short a statement, the
   wait for a resuming server, or a person's browser sign-in. A server that took the request and didn't
   answer is a timeout error (`StatusTimeout`).
 

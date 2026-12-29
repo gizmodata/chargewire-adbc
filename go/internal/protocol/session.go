@@ -308,6 +308,7 @@ func (c *Client) AttachSession(ctx context.Context, id string) (*Session, error)
 	if doc.SessionID != "" && doc.SessionID != id {
 		return nil, fmt.Errorf("the server answered for session %s with session %s", id, doc.SessionID)
 	}
+	c.opened.Store(true)
 	options := maps.Clone(doc.Options)
 	if options == nil {
 		options = map[string]any{}
@@ -335,6 +336,7 @@ func (s *Session) create(ctx context.Context) (*SessionDocument, error) {
 	if doc.SessionID == "" {
 		return nil, errors.New("the server created a session without an id")
 	}
+	s.client.opened.Store(true)
 	if s.options["read_only"] == true && doc.Options["read_only"] != true {
 		// No setup hook or application request may use an unconfirmed session.
 		s.endUnconfirmed(ctx, doc.SessionID)

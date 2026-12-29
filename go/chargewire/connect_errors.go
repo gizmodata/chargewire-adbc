@@ -35,12 +35,12 @@ type connectAdvice struct {
 // explain is protocol.Config.Explain. Its text never repeats an option's
 // value other than host names, and ends with Go's error in brackets.
 func (a *connectAdvice) explain(f *protocol.Failure) string {
-	if protocol.MayHoldCredentials(f.Server) {
+	if !f.Opened && protocol.MayHoldCredentials(f.Server) {
 		return "Cannot connect to the server the uri names: the uri has an @ after its host, so part of a user name or " +
 			"password may have been taken for the host or port. Put no credentials in the uri; use the username and " +
 			"password options."
 	}
-	server := protocol.ServerName(f.Server)
+	server := protocol.OpenedServerName(f.Server)
 	if f.Page != nil {
 		return a.explainPage(f, server)
 	}
@@ -494,7 +494,7 @@ func serverError(err error, client *protocol.Client, op, preposition string) err
 	if transport, ok := errors.AsType[*protocol.TransportError](err); ok && transport.Explanation != "" {
 		return wrapError(err, op)
 	}
-	return wrapError(err, op+" "+preposition+" "+protocol.ServerName(client.BaseURL()))
+	return wrapError(err, op+" "+preposition+" "+client.ServerName())
 }
 
 // connectError is the driver's error for err, a failure to discover the
@@ -504,5 +504,5 @@ func connectError(err error, client *protocol.Client) error {
 	if ok && transport.Explanation != "" || protocol.HasCode(err, protocol.CodeClientHTTPError) {
 		return wrapError(err, "")
 	}
-	return wrapError(err, "connecting to "+protocol.ServerName(client.BaseURL()))
+	return wrapError(err, "connecting to "+client.ServerName())
 }
